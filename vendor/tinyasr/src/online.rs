@@ -16,6 +16,7 @@ pub struct Online<'m> {
     active: bool,
     spoke: bool,
     quiet: usize,
+    pause: usize,
     processed: usize,
     endpoints: Vec<usize>,
     finished: bool,
@@ -24,10 +25,15 @@ pub struct Online<'m> {
 // Allow an isolated word (possibly an address) extra time for the command
 // to start. No keyword list or reference transcript is used.
 const QUIET: usize = 24; // 768 ms
-const ISOLATED_QUIET: usize = 30; // 960 ms
+const ISOLATED_EXTRA: usize = 6; // 192 ms
 
 impl<'m> Online<'m> {
     pub fn new(model: &'m Models, language: &str) -> Result<Self, String> {
+        Self::with_pause(model, language, QUIET)
+    }
+
+    /// Configure the number of 512-sample VAD frames before a commit.
+    pub fn with_pause(model: &'m Models, language: &str, pause: usize) -> Result<Self, String> {
         Ok(Self {
             model,
             stream: model.asr.stream(model.one_lang(language)?),
@@ -37,6 +43,7 @@ impl<'m> Online<'m> {
             active: false,
             spoke: false,
             quiet: 0,
+            pause,
             processed: 0,
             endpoints: Vec::new(),
             finished: false,
@@ -102,8 +109,8 @@ impl<'m> Online<'m> {
                 }
                 let changed = !new.is_empty() || self.spoke != was_speaking;
                 self.tokens.extend(new);
-                if self.quiet >= ISOLATED_QUIET
-                    || (self.quiet >= QUIET
+                if self.quiet >= self.pause.saturating_add(ISOLATED_EXTRA)
+                    || (self.quiet >= self.pause
                         && words(&model.asr.pieces, &self.tokens, 0.0)
                             .iter()
                             .filter(|word| word.w.chars().any(char::is_alphanumeric))

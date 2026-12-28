@@ -2,7 +2,7 @@
   "id": "tinyasr-classic",
   "name": "TinyASR Classic",
   "description": "Offline Russian speech recognition for Classic",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "kind": "rust",
   "main": "tinyasr-classic",
   "arch": "arm64",
@@ -18,6 +18,59 @@
       "type": "select",
       "options": ["en-ru-uk"],
       "default": "en-ru-uk"
+    },
+    {
+      "key": "threads",
+      "label": "Потоки распознавания",
+      "type": "range",
+      "min": 1,
+      "max": 4,
+      "step": 1,
+      "default": 2,
+      "hint": "Применяется со следующей реплики. Для Лайт 1 начните с 2 потоков."
+    },
+    {
+      "key": "vad_pause_ms",
+      "label": "Пауза распознавания TinyASR",
+      "type": "range",
+      "min": 320,
+      "max": 1600,
+      "step": 32,
+      "unit": "мс",
+      "default": 768,
+      "hint": "Внутренняя пауза декодера. После одного слова TinyASR ждёт ещё 192 мс. Пауза ядра Classic задаётся в профиле."
+    },
+    {
+      "key": "asr_file",
+      "label": "Файл весов распознавания",
+      "type": "text",
+      "default": "en-ru-uk.tzf",
+      "hint": "Имя файла .tzf в каталоге данных плагина. После сохранения нажмите «Проверить и применить веса»."
+    },
+    {
+      "key": "asr_sha256",
+      "label": "SHA-256 весов распознавания",
+      "type": "text",
+      "default": "",
+      "hint": "Оставьте пустым для исходного en-ru-uk.tzf. Для других весов укажите контрольную сумму."
+    },
+    {
+      "key": "vad_file",
+      "label": "Файл весов Silero VAD",
+      "type": "text",
+      "default": "silero_vad.onnx",
+      "hint": "Имя файла .onnx в каталоге данных плагина. После сохранения нажмите «Проверить и применить веса»."
+    },
+    {
+      "key": "vad_sha256",
+      "label": "SHA-256 весов Silero VAD",
+      "type": "text",
+      "default": "",
+      "hint": "Оставьте пустым для исходного silero_vad.onnx. Для других весов укажите контрольную сумму."
     }
+  ],
+  "actions": [
+    { "id": "weights-status", "label": "Состояние TinyASR" },
+    { "id": "apply-weights", "label": "Проверить и применить веса" }
   ]
 }

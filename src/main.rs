@@ -1,11 +1,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use jarvis_plugin_sdk::{Plugin, Response, Value, json, process, streaming_stt as stt};
+use config::{Config, Tuning, VAD_STEP_MS, Weights, load_verified};
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process, streaming_stt as stt};
 use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +15,7 @@ use std::{
 use tinyasr::{Event, Models, Online};
 use tokio::sync::{mpsc, oneshot};
 
+mod config;
 #[allow(dead_code)]
 mod wav;
 
@@ -24,16 +24,6 @@ mod wav;
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 const MODEL: &str = "en-ru-uk";
-const ASSETS: [(&str, &str); 2] = [
-    (
-        "en-ru-uk.tzf",
-        "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69",
-    ),
-    (
-        "silero_vad.onnx",
-        "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
-    ),
-];
 const PCM_BLOCK: usize = 640;
 const PCM_QUEUE: usize = 24;
 
@@ -46,8 +36,9 @@ enum Input {
 }
 
 enum Job {
-    Stream(mpsc::Receiver<Input>, Arc<AtomicBool>),
-    Wav(Value, TextReply),
+    Stream(mpsc::Receiver<Input>, Arc<AtomicBool>, Tuning),
+    Wav(Value, TextReply, Tuning),
+    Reload(Weights, oneshot::Sender<Result<bool, String>>),
 }
 
 struct Active {
@@ -70,10 +61,26 @@ struct State {
     latest: u64,
     batch: bool,
     worker: Option<SyncSender<Job>>,
+    config: Config,
+    config_error: Option<String>,
+    loaded_weights: Option<Weights>,
     load_error: Option<String>,
+    reloading: bool,
 }
 
-struct Provider(Mutex<State>);
+impl State {
+    fn ready_worker(&self) -> Result<&SyncSender<Job>, String> {
+        if self.reloading {
+            return Err("weights_loading".into());
+        }
+        self.worker
+            .as_ref()
+            .filter(|_| self.loaded_weights.is_some())
+            .ok_or_else(|| self.load_error.clone().unwrap_or_else(|| "stopped".into()))
+    }
+}
+
+struct Provider(Arc<Mutex<State>>);
 
 fn read<T: DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(|_| "invalid_request".into())
@@ -89,20 +96,59 @@ fn check_model(model: &str, language: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn load(dir: &Path, vad_dir: &Path) -> Result<Models, String> {
-    for ((name, expected), parent) in ASSETS.into_iter().zip([dir, vad_dir]) {
-        let mut src =
-            File::open(parent.join(name)).map_err(|_| format!("missing_weights: {name}"))?;
-        let mut sha = Sha256::new();
-        io::copy(&mut src, &mut sha).map_err(|_| format!("unreadable_weights: {name}"))?;
-        if format!("{:x}", sha.finalize()) != expected {
-            return Err(format!("bad_weight_hash: {name}"));
+struct Loaded {
+    models: Models,
+    weights: Weights,
+    threads: usize,
+}
+
+impl Loaded {
+    fn new(paths: [PathBuf; 2], weights: Weights) -> Result<Self, String> {
+        Ok(Self {
+            models: load_verified(paths)?,
+            weights,
+            threads: 1,
+        })
+    }
+
+    fn set_threads(&mut self, threads: usize) {
+        if self.threads != threads {
+            self.models.set_threads(threads);
+            self.threads = threads;
         }
     }
-    let mut models = Models::load_file(dir.join(ASSETS[0].0), vad_dir.join(ASSETS[1].0))
-        .map_err(|_| "model_load_failed")?;
-    models.set_threads(2);
-    Ok(models)
+}
+
+fn reload(
+    loaded: &mut Option<Loaded>,
+    dirs: &[PathBuf; 2],
+    weights: Weights,
+) -> Result<bool, String> {
+    let paths = weights.verify(&dirs[0], &dirs[1])?;
+    if loaded
+        .as_ref()
+        .is_some_and(|loaded| loaded.weights == weights)
+    {
+        return Ok(false);
+    }
+    // Keep only one recognizer in memory on Lite 1, including during a rollback.
+    let previous = loaded.take().map(|loaded| loaded.weights);
+    match Loaded::new(paths, weights) {
+        Ok(next) => {
+            *loaded = Some(next);
+            Ok(true)
+        }
+        Err(error) => {
+            if let Some(old) = previous {
+                let restored = old
+                    .verify(&dirs[0], &dirs[1])
+                    .and_then(|paths| Loaded::new(paths, old));
+                *loaded =
+                    Some(restored.map_err(|_| format!("{error}; previous_weights_unavailable"))?);
+            }
+            Err(error)
+        }
+    }
 }
 
 struct Decode<'m> {
@@ -110,15 +156,17 @@ struct Decode<'m> {
     text: String,
     time: std::time::Duration,
     samples: usize,
+    tuning: Tuning,
 }
 
 impl<'m> Decode<'m> {
-    fn new(models: &'m Models) -> Result<Self, String> {
+    fn new(models: &'m Models, tuning: Tuning) -> Result<Self, String> {
         Ok(Self {
-            online: Online::new(models, "ru")?,
+            online: Online::with_pause(models, "ru", tuning.pause_ms / VAD_STEP_MS)?,
             text: String::new(),
             time: Default::default(),
             samples: 0,
+            tuning,
         })
     }
 
@@ -156,7 +204,8 @@ impl<'m> Decode<'m> {
         self.time += start.elapsed();
         eprintln!(
             "{}",
-            json!({"event":"stt_done","samples":self.samples,"decode_us":self.time.as_micros()})
+            json!({"event":"stt_done","samples":self.samples,"decode_us":self.time.as_micros(),
+                   "threads":self.tuning.threads,"vad_pause_ms":self.tuning.pause_ms})
         );
         if self.text.len() > stt::MAX_TEXT_BYTES {
             Err("transcript_limit".into())
@@ -166,8 +215,13 @@ impl<'m> Decode<'m> {
     }
 }
 
-fn stream_job(models: &Models, mut input: mpsc::Receiver<Input>, cancelled: &AtomicBool) {
-    let Ok(mut decoder) = Decode::new(models) else {
+fn stream_job(
+    models: &Models,
+    mut input: mpsc::Receiver<Input>,
+    cancelled: &AtomicBool,
+    tuning: Tuning,
+) {
+    let Ok(mut decoder) = Decode::new(models, tuning) else {
         return;
     };
     while let Some(message) = input.blocking_recv() {
@@ -187,7 +241,7 @@ fn stream_job(models: &Models, mut input: mpsc::Receiver<Input>, cancelled: &Ato
     }
 }
 
-fn batch_job(models: &Models, request: &Value) -> TextResult {
+fn batch_job(models: &Models, request: &Value, tuning: Tuning) -> TextResult {
     check_model(
         request["model"].as_str().unwrap_or(""),
         request["language"].as_str().unwrap_or(""),
@@ -208,48 +262,153 @@ fn batch_job(models: &Models, request: &Value) -> TextResult {
     if pcm.len() > stt::MAX_SAMPLES as usize {
         return Err("wav_limit".into());
     }
-    let mut decoder = Decode::new(models)?;
+    let mut decoder = Decode::new(models, tuning)?;
     decoder.push(&pcm);
     decoder.finish()
 }
 
 impl Provider {
-    fn new(dir: &Path, vad_dir: &Path) -> Self {
+    fn new(dirs: [PathBuf; 2], settings: &Map<String, Value>) -> Self {
         let begin = Instant::now();
-        let mut state = State::default();
-        match load(dir, vad_dir) {
-            Ok(models) => {
-                let (worker, work) = std_mpsc::sync_channel(1);
-                match std::thread::Builder::new()
-                    .name("tinyasr-decode".into())
-                    .spawn(move || {
-                        while let Ok(job) = work.recv() {
-                            match job {
-                                Job::Stream(input, cancelled) => {
-                                    stream_job(&models, input, &cancelled)
-                                }
-                                Job::Wav(params, reply) => {
-                                    let _ = reply.send(batch_job(&models, &params));
-                                }
+        let (config, config_error) = match Config::read(settings) {
+            Ok(config) => (config, None),
+            Err(error) => (Config::default(), Some(error)),
+        };
+        let mut loaded = None;
+        let load_error = reload(&mut loaded, &dirs, config.weights.clone()).err();
+        if load_error.is_some() && config.weights != Weights::default() {
+            let _ = reload(&mut loaded, &dirs, Weights::default());
+        }
+        let threads = config.tuning.threads;
+        let loaded_weights = loaded.as_mut().map(|loaded| {
+            loaded.set_threads(threads);
+            loaded.weights.clone()
+        });
+        let state = Arc::new(Mutex::new(State {
+            config,
+            config_error,
+            loaded_weights,
+            load_error,
+            ..State::default()
+        }));
+        let (worker, work) = std_mpsc::sync_channel(1);
+        let shared = Arc::downgrade(&state);
+        let started = std::thread::Builder::new()
+            .name("tinyasr-decode".into())
+            .spawn(move || {
+                while let Ok(job) = work.recv() {
+                    match job {
+                        Job::Stream(input, cancelled, tuning) => {
+                            if let Some(loaded) = loaded.as_mut() {
+                                loaded.set_threads(tuning.threads);
+                                stream_job(&loaded.models, input, &cancelled, tuning);
                             }
                         }
-                    }) {
-                    Ok(_) => {
-                        eprintln!(
-                            "{}",
-                            json!({"event":"stt_ready","model":MODEL,"language":"ru","threads":2,"load_ms":begin.elapsed().as_millis()})
-                        );
-                        state.worker = Some(worker);
+                        Job::Wav(params, reply, tuning) => {
+                            let text = loaded
+                                .as_mut()
+                                .ok_or_else(|| "weights_not_loaded".into())
+                                .and_then(|loaded| {
+                                    loaded.set_threads(tuning.threads);
+                                    batch_job(&loaded.models, &params, tuning)
+                                });
+                            if let Some(state) = shared.upgrade() {
+                                state.lock().unwrap().batch = false;
+                            }
+                            let _ = reply.send(text);
+                        }
+                        Job::Reload(weights, reply) => {
+                            let result = reload(&mut loaded, &dirs, weights);
+                            if let Some(state) = shared.upgrade() {
+                                let mut state = state.lock().unwrap();
+                                state.reloading = false;
+                                state.loaded_weights =
+                                    loaded.as_ref().map(|loaded| loaded.weights.clone());
+                                state.load_error = result.as_ref().err().cloned();
+                            }
+                            let _ = reply.send(result);
+                        }
                     }
-                    Err(_) => state.load_error = Some("worker_start_failed".into()),
                 }
+            });
+        {
+            let mut state = state.lock().unwrap();
+            if started.is_ok() {
+                state.worker = Some(worker);
+            } else {
+                state.loaded_weights = None;
+                state.load_error = Some("worker_start_failed".into());
             }
-            Err(error) => {
-                eprintln!("{}", json!({"event":"stt_unavailable","reason":error}));
-                state.load_error = Some(error);
+            if state.loaded_weights.is_some() {
+                eprintln!(
+                    "{}",
+                    json!({"event":"stt_ready","model":MODEL,"language":"ru",
+                                       "threads":threads,"load_ms":begin.elapsed().as_millis()})
+                );
+            } else {
+                eprintln!(
+                    "{}",
+                    json!({"event":"stt_unavailable","reason":state.load_error})
+                );
             }
         }
-        Self(Mutex::new(state))
+        Self(state)
+    }
+
+    fn weights_status(&self) -> Value {
+        let state = self.0.lock().unwrap();
+        let mut message = match &state.loaded_weights {
+            Some(weights) => {
+                let (asr, vad) = weights.names();
+                format!("Активные веса — {asr} и {vad}.")
+            }
+            None => "Веса не загружены.".into(),
+        };
+        let tuning = state.config.tuning;
+        message.push_str(&format!(
+            " Потоки для следующей реплики — {}. Пауза TinyASR — {} мс.",
+            tuning.threads, tuning.pause_ms
+        ));
+        if state.reloading {
+            message.push_str(" Проверяю и загружаю веса.");
+        } else if state.loaded_weights.as_ref() != Some(&state.config.weights) {
+            message.push_str(" Сохранённые файлы ждут применения.");
+        }
+        if let Some(error) = state.config_error.as_ref().or(state.load_error.as_ref()) {
+            message.push_str(&format!(" Ошибка — {error}."));
+        }
+        json!({ "message": message })
+    }
+
+    async fn apply_weights(&self) -> Value {
+        let (reply, result) = oneshot::channel();
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(error) = &state.config_error {
+                return json!({ "message": error });
+            }
+            if state.active.is_some() || state.batch || state.reloading {
+                return json!({ "message": "Дождитесь окончания распознавания или загрузки и повторите." });
+            }
+            let job = Job::Reload(state.config.weights.clone(), reply);
+            if !state
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.try_send(job).is_ok())
+            {
+                return json!({ "message": "Декодер занят или остановлен. Повторите позже." });
+            }
+            state.reloading = true;
+        }
+        let message = match result.await {
+            Ok(Ok(true)) => "Веса применены. Можно продолжать распознавание.".into(),
+            Ok(Ok(false)) => "Контрольные суммы совпали. Эти веса уже активны.".into(),
+            Ok(Err(error)) => {
+                format!("Не удалось применить веса. {error}. См. «Состояние TinyASR».")
+            }
+            Err(_) => "Декодер остановился во время загрузки.".into(),
+        };
+        json!({ "message": message })
     }
 
     fn open(&self, params: Value) -> Result<Value, String> {
@@ -262,15 +421,13 @@ impl Provider {
         if state.batch || offer.session <= state.latest {
             return Err("busy_or_stale_session".into());
         }
+        state.ready_worker()?;
         state.active.take();
         let (send, input) = mpsc::channel(PCM_QUEUE);
         let cancelled = Arc::new(AtomicBool::new(false));
-        let worker = state
-            .worker
-            .as_ref()
-            .ok_or_else(|| state.load_error.clone().unwrap_or_else(|| "stopped".into()))?;
-        worker
-            .try_send(Job::Stream(input, cancelled.clone()))
+        state
+            .ready_worker()?
+            .try_send(Job::Stream(input, cancelled.clone(), state.config.tuning))
             .map_err(|_| "decoder_busy")?;
         let session = offer.session;
         state.latest = session;
@@ -370,17 +527,13 @@ impl Provider {
             if state.active.is_some() || state.batch {
                 return Err("decoder_busy".into());
             }
-            let worker = state
-                .worker
-                .as_ref()
-                .ok_or_else(|| state.load_error.clone().unwrap_or_else(|| "stopped".into()))?;
-            worker
-                .try_send(Job::Wav(params, reply))
+            state
+                .ready_worker()?
+                .try_send(Job::Wav(params, reply, state.config.tuning))
                 .map_err(|_| "decoder_busy")?;
             state.batch = true;
         }
         let result = result.await;
-        self.0.lock().unwrap().batch = false;
         Ok(json!({"text":result.map_err(|_| "worker_stopped")??}))
     }
 }
@@ -406,10 +559,27 @@ impl Plugin for Provider {
                     Ok(Value::Null)
                 }
                 "stt.transcribe" => self.batch(params).await,
+                "panel.action" => match params["action"].as_str() {
+                    Some("weights-status") => Ok(self.weights_status()),
+                    Some("apply-weights") => Ok(self.apply_weights().await),
+                    _ => Err("unsupported_panel_action".into()),
+                },
                 "uninstall" => Ok(Value::Null),
                 _ => Err("unsupported_method".into()),
             }
         })
+    }
+
+    fn configure(&self, settings: Map<String, Value>) {
+        let config = Config::read(&settings);
+        let mut state = self.0.lock().unwrap();
+        match config {
+            Ok(config) => {
+                state.config = config;
+                state.config_error = None;
+            }
+            Err(error) => state.config_error = Some(error),
+        }
     }
 
     fn stop(&self) {
@@ -429,5 +599,5 @@ async fn main() -> io::Result<()> {
     if args.next().is_some() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    process::serve_rpc(move |_, _| Ok(Box::new(Provider::new(&dir, &vad)))).await
+    process::serve_rpc(move |init, _| Ok(Box::new(Provider::new([dir, vad], &init.settings)))).await
 }
