@@ -3,18 +3,112 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use serde::Deserialize;
 use tinyasr::Models;
 
-const ASR_FILE: &str = "en-ru-uk.tzf";
-const ASR_SHA256: &str = "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69";
-const VAD_FILE: &str = "silero_vad.onnx";
-const VAD_SHA256: &str = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31";
+pub const MODEL: &str = "en-ru-uk";
 pub const VAD_STEP_MS: usize = 32;
 
-#[derive(Clone, Copy)]
+#[derive(Deserialize)]
+struct Manifest {
+    revision: String,
+    assets: Vec<PinnedAsset>,
+}
+
+#[derive(Deserialize)]
+struct PinnedAsset {
+    file: String,
+    bytes: u64,
+    sha256: String,
+}
+
+fn manifest() -> &'static Manifest {
+    static MANIFEST: OnceLock<Manifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../model-manifest.json"))
+            .expect("bundled model manifest")
+    })
+}
+
+fn pinned(name: &str) -> &'static PinnedAsset {
+    manifest()
+        .assets
+        .iter()
+        .find(|asset| asset.file == name)
+        .expect("bundled model asset")
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Mode {
+    #[default]
+    Auto,
+    Wav,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Language {
+    #[default]
+    Russian,
+    Ukrainian,
+    English,
+    Profile,
+}
+
+impl Language {
+    pub fn resolve(self, profile: &str) -> Result<&'static str, String> {
+        match self {
+            Self::Russian => Ok("ru"),
+            Self::Ukrainian => Ok("uk"),
+            Self::English => Ok("en"),
+            Self::Profile => {
+                let normalized = profile.trim().to_ascii_lowercase().replace('_', "-");
+                let mut parts = normalized.split('-');
+                let language = parts.next().unwrap_or_default();
+                if parts.any(|part| {
+                    part.is_empty()
+                        || part.len() > 8
+                        || !part.bytes().all(|ch| ch.is_ascii_alphanumeric())
+                }) {
+                    return Err("unsupported_language".into());
+                }
+                match language {
+                    "" if normalized.is_empty() => Ok("ru"),
+                    "ru" => Ok("ru"),
+                    "uk" => Ok("uk"),
+                    "en" => Ok("en"),
+                    _ => Err("unsupported_language".into()),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WavDecoder {
+    #[default]
+    Online,
+    Context,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Storage {
+    #[default]
+    Auto,
+    Data,
+    Temporary,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     pub threads: usize,
     pub pause_ms: usize,
+    pub mode: Mode,
+    pub language: Language,
+    pub wav_decoder: WavDecoder,
+    pub beam: usize,
 }
 
 impl Default for Tuning {
@@ -22,6 +116,10 @@ impl Default for Tuning {
         Self {
             threads: 2,
             pause_ms: 768,
+            mode: Mode::Auto,
+            language: Language::Russian,
+            wav_decoder: WavDecoder::Online,
+            beam: 1,
         }
     }
 }
@@ -36,24 +134,29 @@ struct Asset {
 pub struct Weights {
     asr: Asset,
     vad: Asset,
+    storage: Storage,
 }
 
 impl Default for Weights {
     fn default() -> Self {
         Self {
-            asr: Asset {
-                name: ASR_FILE.into(),
-                sha256: ASR_SHA256.into(),
-            },
-            vad: Asset {
-                name: VAD_FILE.into(),
-                sha256: VAD_SHA256.into(),
-            },
+            asr: Asset::from(pinned("en-ru-uk.tzf")),
+            vad: Asset::from(pinned("silero_vad.onnx")),
+            storage: Storage::Auto,
         }
     }
 }
 
-#[derive(Default)]
+impl From<&PinnedAsset> for Asset {
+    fn from(pinned: &PinnedAsset) -> Self {
+        Self {
+            name: pinned.file.clone(),
+            sha256: pinned.sha256.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct Config {
     pub tuning: Tuning,
     pub weights: Weights,
@@ -72,27 +175,67 @@ impl Config {
         if !pause_ms.is_multiple_of(VAD_STEP_MS) {
             return Err("Пауза распознавания должна быть кратна 32 мс.".into());
         }
+        let mode = match text(settings, "mode")?.unwrap_or("auto") {
+            "auto" => Mode::Auto,
+            "wav" => Mode::Wav,
+            _ => return Err("Выберите режим Auto или WAV.".into()),
+        };
+        let language = match text(settings, "language")?.unwrap_or("ru") {
+            "ru" => Language::Russian,
+            "uk" => Language::Ukrainian,
+            "en" => Language::English,
+            "profile" => Language::Profile,
+            _ => return Err("Выберите русский, украинский, английский или язык профиля.".into()),
+        };
+        let wav_decoder = match text(settings, "wav_decoder")?.unwrap_or("online") {
+            "online" => WavDecoder::Online,
+            "context" => WavDecoder::Context,
+            _ => return Err("Выберите декодер WAV Online или Context.".into()),
+        };
+        let beam = match settings.get("wav_beam") {
+            Some(Value::String(value)) => value.parse().unwrap_or_default(),
+            _ => number(settings, "wav_beam", 1, 1, 4)?,
+        };
+        if !matches!(beam, 1 | 2 | 4) {
+            return Err("Для WAV Context выберите Beam 1, 2 или 4.".into());
+        }
+        let storage = match text(settings, "storage")?.unwrap_or("auto") {
+            "auto" => Storage::Auto,
+            "data" => Storage::Data,
+            "temporary" => Storage::Temporary,
+            "custom" => Storage::Custom,
+            _ => return Err("Выберите место хранения весов.".into()),
+        };
+        let weights = Weights {
+            asr: asset(
+                settings,
+                "asr_file",
+                "asr_sha256",
+                ".tzf",
+                defaults.weights.asr,
+            )?,
+            vad: asset(
+                settings,
+                "vad_file",
+                "vad_sha256",
+                ".onnx",
+                defaults.weights.vad,
+            )?,
+            storage,
+        };
+        if storage == Storage::Temporary && !weights.standard() {
+            return Err("Временный каталог поддерживает только стандартные веса.".into());
+        }
         Ok(Self {
             tuning: Tuning {
                 threads: number(settings, "threads", defaults.tuning.threads, 1, 4)?,
                 pause_ms,
+                mode,
+                language,
+                wav_decoder,
+                beam,
             },
-            weights: Weights {
-                asr: asset(
-                    settings,
-                    "asr_file",
-                    "asr_sha256",
-                    ".tzf",
-                    defaults.weights.asr,
-                )?,
-                vad: asset(
-                    settings,
-                    "vad_file",
-                    "vad_sha256",
-                    ".onnx",
-                    defaults.weights.vad,
-                )?,
-            },
+            weights,
         })
     }
 }
@@ -102,36 +245,78 @@ impl Weights {
         (&self.asr.name, &self.vad.name)
     }
 
+    fn standard(&self) -> bool {
+        self.asr == Asset::from(pinned("en-ru-uk.tzf"))
+            && self.vad == Asset::from(pinned("silero_vad.onnx"))
+    }
+
+    pub fn source(&self, path: &Path) -> &'static str {
+        if self.storage == Storage::Temporary {
+            "временный каталог"
+        } else if !self.standard() || self.storage == Storage::Custom {
+            "собственные файлы"
+        } else if path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == format!("tinyasr-{}", manifest().revision).as_str())
+        {
+            "версия из установщика"
+        } else {
+            "каталог данных плагина"
+        }
+    }
+
     pub fn verify(&self, dir: &Path, vad_dir: &Path) -> Result<[PathBuf; 2], String> {
-        Ok([
-            self.asr.verify(dir, ASR_FILE, ASR_SHA256, 48 << 20)?,
-            self.vad.verify(vad_dir, VAD_FILE, VAD_SHA256, 4 << 20)?,
-        ])
+        let check = |asr_dir: &Path, vad_dir: &Path| {
+            Ok([
+                self.asr.verify(asr_dir, pinned("en-ru-uk.tzf"), 48 << 20)?,
+                self.vad
+                    .verify(vad_dir, pinned("silero_vad.onnx"), 4 << 20)?,
+            ])
+        };
+        let name = format!("tinyasr-{}", manifest().revision);
+        if self.storage == Storage::Temporary {
+            let temp = Path::new("/tmp");
+            let tmpfs = std::fs::read_to_string("/proc/mounts").is_ok_and(|mounts| {
+                mounts.lines().any(|line| {
+                    let mut fields = line.split_ascii_whitespace();
+                    fields.next();
+                    fields.next() == Some("/tmp") && fields.next() == Some("tmpfs")
+                })
+            });
+            if !tmpfs {
+                return Err("temporary_requires_tmpfs".into());
+            }
+            let temp = temp.join(name);
+            return check(&temp, &temp);
+        }
+        let local = check(dir, vad_dir);
+        if local.is_ok() || !self.standard() || self.storage == Storage::Custom {
+            return local;
+        }
+        let installed = dir.join(name);
+        if installed.is_dir() {
+            check(&installed, &installed)
+        } else {
+            local
+        }
     }
 }
 
 impl Asset {
-    fn verify(
-        &self,
-        dir: &Path,
-        default_name: &str,
-        default_sha: &str,
-        limit: u64,
-    ) -> Result<PathBuf, String> {
+    fn verify(&self, dir: &Path, pinned: &PinnedAsset, limit: u64) -> Result<PathBuf, String> {
         let path = dir.join(&self.name);
+        let standard = self.name == pinned.file && self.sha256 == pinned.sha256;
         let meta = path
             .symlink_metadata()
             .map_err(|_| format!("missing_weights: {}", self.name))?;
-        // The existing installation may link the pinned weights from a separate disk.
-        if !meta.is_file()
-            && !(meta.is_symlink() && self.name == default_name && self.sha256 == default_sha)
-        {
+        // Older installs may link the pinned weights from a separate disk.
+        if !(meta.is_file() || meta.is_symlink() && standard) {
             return Err(format!("invalid_weight_file: {}", self.name));
         }
-        if !path
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= limit)
-        {
+        if !path.metadata().is_ok_and(|meta| {
+            meta.is_file() && meta.len() <= limit && (!standard || meta.len() == pinned.bytes)
+        }) {
             return Err(format!("invalid_weight_size_or_type: {}", self.name));
         }
         let file = File::open(&path).map_err(|_| format!("unreadable_weights: {}", self.name))?;
@@ -146,8 +331,7 @@ impl Asset {
 }
 
 pub fn load_verified([asr, vad]: [PathBuf; 2]) -> Result<Models, String> {
-    let models =
-        Models::load_file(asr, vad).map_err(|error| format!("model_load_failed: {error}"))?;
+    let models = Models::load_file(asr, vad).map_err(|_| "model_load_failed")?;
     if !models.langs().contains(&"ru") {
         return Err("model_missing_russian".into());
     }

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$ModelPath,
     [string]$VadPath,
     [string]$CacheDirectory = (Join-Path $PSScriptRoot 'model-cache')
@@ -33,6 +33,50 @@ function Expand-ProbeAsset {
     } finally { $inputStream.Dispose() }
 }
 
+function Receive-ModelAsset {
+    param([Uri]$Uri, [string]$Target, [long]$ExpectedLength)
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    for ($redirect = 0; $redirect -le 4; $redirect++) {
+        if ($Uri.Scheme -ne 'https' -or $Uri.UserInfo -or !$Uri.IsDefaultPort -or
+            ($Uri.Host -ne 'huggingface.co' -and !$Uri.Host.EndsWith('.hf.co'))) {
+            throw 'Model download uses an unapproved host or transport.'
+        }
+        $request = [Net.HttpWebRequest]::Create($Uri)
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = 15000
+        $request.ReadWriteTimeout = 15000
+        try { $response = $request.GetResponse() }
+        catch { throw 'Model download failed. Check network access and retry.' }
+        try {
+            if ([int]$response.StatusCode -in 301,302,303,307,308) {
+                if (!$response.Headers['Location']) { throw 'Model download redirect has no destination.' }
+                $Uri = [Uri]::new($Uri, $response.Headers['Location'])
+                continue
+            }
+            if ([int]$response.StatusCode -ne 200 -or
+                ($response.ContentLength -ge 0 -and $response.ContentLength -ne $ExpectedLength)) {
+                throw 'Unexpected model response status or length.'
+            }
+            $inputStream = $response.GetResponseStream()
+            try {
+                $output = [IO.File]::Open($Target, [IO.FileMode]::CreateNew)
+                try {
+                    $buffer = New-Object byte[] 65536
+                    while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        if ($deadline.Elapsed.TotalSeconds -gt 180 -or $output.Length + $read -gt $ExpectedLength) {
+                            throw 'Model download exceeds the time or size limit.'
+                        }
+                        $output.Write($buffer, 0, $read)
+                    }
+                    if ($output.Length -ne $ExpectedLength) { throw 'Model download is incomplete.' }
+                } finally { $output.Dispose() }
+            } finally { $inputStream.Dispose() }
+            return
+        } finally { $response.Dispose() }
+    }
+    throw 'Too many model download redirects.'
+}
+
 $paths = @{}
 foreach ($asset in $manifest.assets) {
     $custom = if ($asset.file -eq 'en-ru-uk.tzf') { $ModelPath } else { $VadPath }
@@ -61,7 +105,7 @@ foreach ($asset in $manifest.assets) {
         try {
             $source = $custom
             if (!$source) {
-                Invoke-WebRequest -UseBasicParsing -Uri ($asset.url + '?download=true') -TimeoutSec 180 -OutFile $archive
+                Receive-ModelAsset -Uri ($asset.url + '?download=true') -Target $archive -ExpectedLength $asset.gzip_bytes
                 if (!(Test-Asset $archive $asset.gzip_bytes $asset.gzip_sha256)) {
                     throw "Downloaded asset hash or size mismatch ($($asset.file))"
                 }

@@ -13,6 +13,28 @@ pub fn read(path: &Path) -> Result<Vec<i16>, String> {
     parse(&bytes)
 }
 
+/// Restore usable levels in very quiet captured WAV only. Keep silence and near-zero
+/// noise below the gate, and leave ordinary PCM untouched.
+pub(crate) fn quiet_gain(pcm: &[i16]) -> f32 {
+    const PEAK_TARGET: u16 = 640;
+    let peak = pcm
+        .iter()
+        .map(|sample| sample.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if !(24..512).contains(&peak) {
+        return 1.0;
+    }
+    let squares: u64 = pcm
+        .iter()
+        .map(|&sample| i64::from(sample).pow(2) as u64)
+        .sum();
+    if squares < 36 * pcm.len() as u64 {
+        return 1.0;
+    }
+    (f32::from(PEAK_TARGET) / f32::from(peak)).min(8.0)
+}
+
 fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
@@ -95,6 +117,15 @@ mod tests {
     #[test]
     fn ancillary_chunks_and_extended_format() {
         assert_eq!(parse(&fixture()).unwrap(), [i16::MIN, i16::MAX]);
+    }
+
+    #[test]
+    fn gain_is_bounded_and_preserves_silence_and_normal_levels() {
+        assert_eq!(quiet_gain(&[0; 1600]), 1.0);
+        assert_eq!(quiet_gain(&[2; 1600]), 1.0);
+        assert_eq!(quiet_gain(&[24, -24]), 8.0);
+        assert_eq!(quiet_gain(&[320, -320]), 2.0);
+        assert_eq!(quiet_gain(&[16384, -16384]), 1.0);
     }
 
     #[test]

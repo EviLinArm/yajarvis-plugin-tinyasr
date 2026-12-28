@@ -11,13 +11,16 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class RPC:
-    def __init__(self, binary, assets, settings=None):
+    def __init__(self, binary, assets, settings=None, await_ready=True):
+        self.await_ready = await_ready
+        self.started = time.perf_counter()
         self.stderr = tempfile.TemporaryFile()
         self.proc = subprocess.Popen([str(binary), str(assets)], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self.stderr)
@@ -39,14 +42,26 @@ class RPC:
 
     def __enter__(self):
         assert self.call("init", dict(api=2, settings=self.settings))["api"] == 2
+        self.init_ms = (time.perf_counter() - self.started) * 1000
+        if self.await_ready:
+            self.wait_for_status(lambda status: status.get("ready"))
         return self
+
+    def wait_for_status(self, predicate, seconds=20):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            status = self.call("panel.action", {"action": "weights-status"})
+            if predicate(status):
+                return status
+            time.sleep(0.02)
+        raise AssertionError("Timed out waiting for model state")
 
     def call(self, method, params=None, error=None):
         self.id += 1
         payload = json.dumps(dict(id=self.id, method=method, params=params), separators=(",", ":")).encode()
         self.proc.stdin.write(struct.pack("<I", len(payload)) + payload)
         self.proc.stdin.flush()
-        reply = self.replies.get(timeout=12)
+        reply = self.replies.get(timeout=45)
         assert isinstance(reply, dict) and reply["id"] == self.id, reply
         if error:
             assert error in reply["error"], reply
@@ -149,6 +164,38 @@ def live_settings_test(binary, assets, defaults):
             assert "реплики — 3" in status and "896 мс" in status
 
 
+def test_modes(binary, assets):
+    wav = dict(rate=16000, format="wav", language="ru", audio_b64=silence_wav(2187))
+    with RPC(binary, assets, {"mode": "wav"}) as rpc:
+        assert rpc.call("stt.stream.open", offer(1, "")) == {"status": "unsupported"}
+        rpc.call("stt.stream.feed", dict(session=1, offset=0, samples=1, pcm="AAA="), error="unknown_session")
+        assert rpc.call("stt.transcribe", wav) == {"text": ""}
+        assert "WAV Online" in panel(rpc, "weights-status")
+        rpc.call("stt.transcribe", dict(wav, audio_b64="!!!!"), error="invalid_base64")
+        rpc.call("stt.transcribe", dict(wav, audio_b64="AAAA"), error="RIFF/WAVE")
+        rpc.call("stt.transcribe", dict(wav, audio_b64=silence_wav(736001)), error="wav_limit")
+        rpc.call("stt.transcribe", dict(wav, rate=8000), error="expected_16khz_wav")
+        assert "прошла" in panel(rpc, "self-test")
+        for beam in (1, 2, 4):
+            rpc.call("configure", {"mode": "wav", "language": "profile", "wav_decoder": "context", "wav_beam": beam})
+            for locale in ("ru-RU", "ru_RU", " UK_ua ", "en-US", ""):
+                assert rpc.call("stt.transcribe", dict(wav, language=locale)) == {"text": ""}
+            rpc.call("stt.transcribe", dict(wav, language="de-DE"), error="unsupported_language")
+            assert "WAV Context" in panel(rpc, "weights-status")
+        rpc.call("configure", {"language": "uk"})
+        assert rpc.call("stt.transcribe", dict(wav, language="en-US")) == {"text": ""}
+        assert "язык uk" in panel(rpc, "weights-status")
+        assert rpc.call("stt.stream.open", dict(offer(2, ""), language="en-US"))["status"] == "ready"
+        rpc.call("configure", {"mode": "wav", "language": "en"})
+        rpc.call("stt.stream.cancel", {"session": 1})
+        feed_silence(rpc, 2, 913, 319)
+        assert rpc.call("stt.stream.end", dict(session=2, samples=913))["text"] == ""
+        assert "Streaming, язык uk" in panel(rpc, "weights-status")
+        assert rpc.call("stt.stream.open", offer(3, "")) == {"status": "unsupported"}
+        assert rpc.call("stt.transcribe", wav) == {"text": ""}
+        assert "язык en" in panel(rpc, "weights-status")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
@@ -159,8 +206,11 @@ def main():
     model = next(field for field in manifest["settings"] if field["key"] == "stt_model")
     assert model["type"] == "select" and model["options"] == [model["default"]] == ["en-ru-uk"]
     defaults = {field["key"]: field["default"] for field in manifest["settings"]}
-    assert defaults == dict(stt_model="en-ru-uk", threads=2, vad_pause_ms=768, asr_file="en-ru-uk.tzf",
-                            asr_sha256="", vad_file="silero_vad.onnx", vad_sha256="")
+    legacy = dict(stt_model="en-ru-uk", threads=2, vad_pause_ms=768, asr_file="en-ru-uk.tzf",
+                  asr_sha256="", vad_file="silero_vad.onnx", vad_sha256="")
+    assert all(defaults[key] == value for key, value in legacy.items())
+    assert defaults | legacy == dict(legacy, mode="auto", language="ru", storage="auto",
+                                     wav_decoder="online", wav_beam="1")
     samples = 16000
     with RPC(binary, assets) as rpc:
         assert rpc.call("stt.stream.open", offer(1, model["default"], 2)) == {"status": "unsupported"}
@@ -172,24 +222,38 @@ def main():
         rpc.call("stt.stream.cancel", dict(session=1))
         rpc.call("stt.stream.cancel", dict(session=1))
         rpc.call("stt.stream.end", dict(session=1, samples=0), error="unknown_session")
-        for session, block in enumerate((320, 640, 777, 1600), 2):
+        for session, block in enumerate((1, 319, 320, 512, 640, 777, 1600), 2):
             rpc.call("stt.stream.open", offer(session, model["default"]))
-            feed_silence(rpc, session, samples, block)
-            end = dict(session=session, samples=samples)
+            count = 701 if block == 1 else samples
+            feed_silence(rpc, session, count, block)
+            end = dict(session=session, samples=count)
             assert rpc.call("stt.stream.end", end) == dict(**end, text="")
             rpc.call("stt.stream.end", end, error="unknown_session")
         assert rpc.call("stt.transcribe", dict(rate=16000, format="wav", language="ru",
                         audio_b64=silence_wav(samples))) == {"text": ""}
     assert sum(item["event"] == "stt_ready" for item in rpc.diagnostics) == 1
-    with tempfile.TemporaryDirectory() as missing, RPC(binary, missing) as unloaded:
+    with tempfile.TemporaryDirectory() as missing, RPC(binary, missing, await_ready=False) as unloaded:
+        unloaded.wait_for_status(lambda state: "missing_weights" in state["message"])
         unloaded.call("stt.stream.open", offer(1, model["default"]), error="missing_weights")
         for name in ("en-ru-uk.tzf", "silero_vad.onnx"):
             shutil.copyfile(assets / name, Path(missing) / name)
         assert "Веса применены" in panel(unloaded, "apply-weights")
         assert unloaded.call("stt.transcribe", dict(rate=16000, format="wav",
                               audio_b64=silence_wav(16000))) == {"text": ""}
-    live_settings_test(binary, assets, defaults)
-    print("Passed: four PCM fragment sizes, WAV fallback, model selection, cancellation and missing weights.")
+    live_settings_test(binary, assets, legacy)
+    test_modes(binary, assets)
+    sample = ROOT / "tests/fixtures/daylight-stars.wav"
+    packed = base64.b64encode(sample.read_bytes()).decode("ascii")
+    request = dict(rate=16000, format="wav", audio_b64=packed)
+    with RPC(binary, assets) as rpc:
+        online = rpc.call("stt.transcribe", request)["text"]
+        assert online.casefold().replace("ё", "е").startswith("почему днем не видно"), online
+        rpc.call("configure", {"wav_decoder": "context", "wav_beam": 2})
+        context = rpc.call("stt.transcribe", request)["text"]
+        assert context.casefold().replace("ё", "е").rstrip(".?!") == "почему днем не видно звезд", context
+    for event in rpc.diagnostics:
+        assert all(key not in event for key in ("text", "audio", "audio_b64", "pcm")), event
+    print("Passed: seven PCM fragment sizes, WAV fallback, model selection, cancellation and missing weights.")
     print("Passed: per-turn settings, idle weight reload, rejected files, rollback and defaults in the same process.")
 
 

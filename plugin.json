@@ -1,23 +1,66 @@
 {
   "id": "tinyasr-classic",
   "name": "TinyASR Classic",
-  "description": "Offline Russian speech recognition for Classic",
-  "version": "0.4.0",
+  "description": "Локальное распознавание речи для своего пайплайна YaJarvis",
+  "version": "0.5.0",
   "kind": "rust",
   "main": "tinyasr-classic",
   "arch": "arm64",
   "api": 2,
   "category": "assistant",
   "min_core": "0.11.8",
-  "provides": ["stt", "stt_stream", "local_stt"],
+  "provides": [
+    "stt",
+    "stt_stream",
+    "local_stt"
+  ],
   "permissions": [],
   "settings": [
     {
       "key": "stt_model",
       "label": "Модель STT",
       "type": "select",
-      "options": ["en-ru-uk"],
+      "options": [
+        "en-ru-uk"
+      ],
       "default": "en-ru-uk"
+    },
+    {
+      "key": "mode",
+      "label": "Транспорт",
+      "type": "select",
+      "options": [
+        "auto",
+        "wav"
+      ],
+      "default": "auto",
+      "hint": "Auto принимает поток при поддержке ядра. WAV принимает готовую запись."
+    },
+    {
+      "key": "language",
+      "label": "Язык речи",
+      "type": "select",
+      "options": [
+        "ru",
+        "uk",
+        "en",
+        "profile"
+      ],
+      "default": "ru",
+      "hint": "Параметр profile берёт язык из запроса YaJarvis. Автоопределения речи нет."
+    },
+    {
+      "key": "storage",
+      "label": "Хранение весов",
+      "type": "select",
+      "options": [
+        "auto",
+        "data",
+        "temporary",
+        "custom"
+      ],
+      "default": "auto",
+      "hint": "Временные веса размещает скрипт на ПК. После перезапуска их может понадобиться установить снова."
     },
     {
       "key": "threads",
@@ -39,6 +82,29 @@
       "unit": "мс",
       "default": 768,
       "hint": "Внутренняя пауза декодера. После одного слова TinyASR ждёт ещё 192 мс. Пауза ядра Classic задаётся в профиле."
+    },
+    {
+      "key": "wav_decoder",
+      "label": "Декодер WAV",
+      "type": "select",
+      "options": [
+        "online",
+        "context"
+      ],
+      "default": "online",
+      "hint": "Online соответствует прежнему декодеру. Context анализирует запись целиком по фрагментам. На поток не влияет."
+    },
+    {
+      "key": "wav_beam",
+      "label": "Beam для WAV Context",
+      "type": "select",
+      "options": [
+        "1",
+        "2",
+        "4"
+      ],
+      "default": "1",
+      "hint": "Учитывается только для WAV Context."
     },
     {
       "key": "asr_file",
@@ -70,7 +136,21 @@
     }
   ],
   "actions": [
-    { "id": "weights-status", "label": "Состояние TinyASR" },
-    { "id": "apply-weights", "label": "Проверить и применить веса" }
+    {
+      "id": "weights-status",
+      "label": "Состояние TinyASR"
+    },
+    {
+      "id": "install-weights",
+      "label": "Как установить стандартные веса"
+    },
+    {
+      "id": "apply-weights",
+      "label": "Проверить и применить веса"
+    },
+    {
+      "id": "self-test",
+      "label": "Самопроверка"
+    }
   ]
 }

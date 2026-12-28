@@ -20,6 +20,7 @@ pub struct Online<'m> {
     processed: usize,
     endpoints: Vec<usize>,
     finished: bool,
+    emit_partial: bool,
 }
 
 // Allow an isolated word (possibly an address) extra time for the command
@@ -47,7 +48,13 @@ impl<'m> Online<'m> {
             processed: 0,
             endpoints: Vec::new(),
             finished: false,
+            emit_partial: true,
         })
+    }
+
+    /// Disable partial text construction for callers that consume only commits.
+    pub fn set_emit_partial(&mut self, enabled: bool) {
+        self.emit_partial = enabled;
     }
 
     /// Source sample positions of VAD commits. EOF never counts as a VAD commit.
@@ -119,7 +126,7 @@ impl<'m> Online<'m> {
                 {
                     self.endpoints.push(self.processed);
                     self.commit(&mut events);
-                } else if self.spoke && changed {
+                } else if self.emit_partial && self.spoke && changed {
                     events.push(Event::Partial {
                         open: Vec::new(),
                         tail: self.output(),
