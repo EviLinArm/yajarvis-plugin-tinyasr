@@ -1,0 +1,6 @@
+/.sdk/
+/dist/
+/model-cache/
+/target/
+/.idea/
+**/__pycache__/

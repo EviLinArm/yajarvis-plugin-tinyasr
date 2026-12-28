@@ -1,0 +1,35 @@
+[workspace]
+members = ["."]
+exclude = [".sdk/jarvis/plugin-sdk", "vendor/tinyasr"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "io-util"] }
+
+[package]
+name = "tinyasr-classic"
+version = "0.3.2"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+jarvis-plugin-sdk = { path = ".sdk/jarvis/plugin-sdk", features = ["process"] }
+tinyasr = { path = "vendor/tinyasr" }
+sha2 = "=0.10.9"
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))'.dependencies]
+dlmalloc = { version = "=0.2.14", features = ["global"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

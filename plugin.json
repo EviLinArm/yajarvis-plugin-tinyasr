@@ -1,0 +1,23 @@
+{
+  "id": "tinyasr-classic",
+  "name": "TinyASR Classic",
+  "description": "Offline Russian speech recognition for Classic",
+  "version": "0.3.2",
+  "kind": "rust",
+  "main": "tinyasr-classic",
+  "arch": "arm64",
+  "api": 2,
+  "category": "assistant",
+  "min_core": "0.11.8",
+  "provides": ["stt", "stt_stream", "local_stt"],
+  "permissions": [],
+  "settings": [
+    {
+      "key": "stt_model",
+      "label": "Модель STT",
+      "type": "select",
+      "options": ["en-ru-uk"],
+      "default": "en-ru-uk"
+    }
+  ]
+}
