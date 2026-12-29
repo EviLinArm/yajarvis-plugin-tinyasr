@@ -46,7 +46,9 @@ try {
     [IO.File]::WriteAllLines((Join-Path $PSScriptRoot 'dist/elf.json'), [string[]]$verification)
     python -c "import sys,zipfile; z=zipfile.ZipFile('dist/tinyasr-classic-arm64.zip','w',zipfile.ZIP_DEFLATED); z.write('plugin.json'); z.write(sys.argv[1],'tinyasr-classic'); z.close()" $elf
     if ($LASTEXITCODE) { throw 'Plugin ZIP creation failed' }
-    Get-FileHash dist/tinyasr-classic-arm64.zip
+    # YaJarvis discovers ARM64 plugins by the exact release asset name.
+    Copy-Item -LiteralPath dist/tinyasr-classic-arm64.zip -Destination dist/jarvis-plugin-arm64.zip -Force
+    Get-FileHash -LiteralPath dist/jarvis-plugin-arm64.zip, dist/tinyasr-classic-arm64.zip
 } finally {
     $env:Path = $oldPath
     $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
