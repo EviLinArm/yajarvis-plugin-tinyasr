@@ -2,7 +2,7 @@
   "id": "tinyasr-classic",
   "name": "TinyASR Classic",
   "description": "Распознаёт речь на устройстве. Нужен поток PCM от YaJarvis. После установки нажмите «Установить стандартные веса».",
-  "version": "0.6.0",
+  "version": "1.0.0",
   "kind": "rust",
   "main": "tinyasr-classic",
   "arch": "arm64",
