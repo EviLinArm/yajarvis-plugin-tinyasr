@@ -27,6 +27,8 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 const PCM_BLOCK: usize = 640;
 const PCM_QUEUE: usize = 24;
+// Stay well inside Classic's 2 s per-Feed deadline even if the worker stalls.
+const PCM_WAIT: Duration = Duration::from_millis(750);
 
 type TextResult = Result<String, String>;
 type TextReply = oneshot::Sender<Result<(String, Instant), String>>;
@@ -51,6 +53,7 @@ enum Job {
 struct StreamProgress {
     session: u64,
     cancelled: AtomicBool,
+    stopped: Notify,
     queued: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -70,6 +73,7 @@ struct Active {
     offer: stt::Open,
     received: u32,
     pending: Vec<i16>,
+    queue_wait: Duration,
     send: Option<mpsc::Sender<Input>>,
     progress: Arc<StreamProgress>,
 }
@@ -77,6 +81,7 @@ struct Active {
 impl Drop for Active {
     fn drop(&mut self) {
         self.progress.cancelled.store(true, Ordering::Release);
+        self.progress.stopped.notify_waiters();
     }
 }
 
@@ -136,7 +141,7 @@ impl State {
     fn discard(&mut self, reason: &'static str) {
         if let Some(active) = self.active.take() {
             let stats = json!({"event":"stt_discard","session":active.offer.session,
-                "samples":active.received, "reason":reason,
+                "samples":active.received, "reason":reason, "queue_wait_us":active.queue_wait.as_micros(),
                 "stage":if active.send.is_some() {"feed"}else{"end"},
                 "queued_peak_ms":active.progress.peak.load(Ordering::Relaxed)/16});
             drop(active);
@@ -319,7 +324,7 @@ impl Provider {
                 let reason = match stats["reason"].as_str() {
                     Some("host_cancel") => "отмена от YaJarvis",
                     Some("superseded") => "начался новый запрос",
-                    Some("pcm_queue_overflow") => "очередь переполнена",
+                    Some("pcm_queue_overflow") => "декодер не успел освободить очередь",
                     Some("final_timeout") => "истекло время ожидания",
                     Some("shutdown") => "плагин остановлен",
                     _ => "ошибка декодирования",
@@ -582,6 +587,7 @@ impl Provider {
             offer,
             received: 0,
             pending: Vec::with_capacity(PCM_BLOCK),
+            queue_wait: Duration::ZERO,
             send: Some(send),
             progress,
         });
@@ -591,29 +597,71 @@ impl Provider {
         }))
     }
 
-    fn feed(&self, params: Value) -> Result<Value, String> {
+    async fn feed(&self, params: Value) -> Result<Value, String> {
         let frame: stt::Audio = read(params)?;
-        let mut state = lock_state(&self.0);
-        let active = state.active.as_mut().ok_or("unknown_session")?;
-        let pcm = frame.decode(&active.offer, active.received)?;
-        let send = active.send.as_ref().ok_or("already_finalizing")?;
-        // Bound queued audio in samples. Short RPC frames must not exhaust the
-        // queue before the decoder has had enough samples for one step.
-        let mut rest = pcm.as_slice();
-        while !rest.is_empty() {
-            let (head, tail) = rest.split_at(rest.len().min(PCM_BLOCK - active.pending.len()));
-            active.pending.extend_from_slice(head);
-            rest = tail;
-            if active.pending.len() == PCM_BLOCK {
-                let block = std::mem::replace(&mut active.pending, Vec::with_capacity(PCM_BLOCK));
-                active.progress.enqueue(PCM_BLOCK);
-                if send.try_send(Input::Pcm(block)).is_err() {
-                    active.progress.dequeue(PCM_BLOCK);
-                    state.discard("pcm_queue_overflow");
-                    return Err("pcm_queue_overflow".into());
+        let (pcm, send, progress, blocks) = {
+            let state = lock_state(&self.0);
+            let active = state.active.as_ref().ok_or("unknown_session")?;
+            let pcm = frame.decode(&active.offer, active.received)?;
+            let send = active.send.as_ref().ok_or("already_finalizing")?;
+            let blocks = (active.pending.len() + pcm.len()) / PCM_BLOCK;
+            (pcm, send.clone(), active.progress.clone(), blocks)
+        };
+
+        // Reserve the entire frame before consuming any of it. The decoder
+        // can catch up without holding the state lock or blocking Cancel.
+        let mut waited = Duration::ZERO;
+        let permits = match send.try_reserve_many(blocks) {
+            Ok(permits) => Ok(permits),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("decoder_stopped"),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let started = Instant::now();
+                let stopped = progress.stopped.notified();
+                if progress.cancelled.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                let result = tokio::select! {
+                    _ = stopped => return Err("cancelled".into()),
+                    result = tokio::time::timeout(PCM_WAIT, send.reserve_many(blocks)) => result,
+                };
+                waited = started.elapsed();
+                match result {
+                    Ok(Ok(permits)) => Ok(permits),
+                    Ok(Err(_)) => Err("decoder_stopped"),
+                    Err(_) => Err("pcm_queue_overflow"),
                 }
             }
+        };
+
+        // RPCs may run concurrently. A late Feed must never affect a new
+        // stream, duplicate a frame or race an already accepted End.
+        let mut state = lock_state(&self.0);
+        let active = state
+            .active
+            .as_mut()
+            .filter(|a| a.offer.session == frame.session && a.send.is_some())
+            .ok_or("cancelled")?;
+        if active.received != frame.offset {
+            return Err("unexpected_offset_or_session".into());
         }
+        active.queue_wait += waited;
+        let permits = match permits {
+            Ok(permits) => permits,
+            Err(reason) => {
+                state.discard(reason);
+                return Err(reason.into());
+            }
+        };
+        let mut rest = pcm.as_slice();
+        for permit in permits {
+            let (head, tail) = rest.split_at(PCM_BLOCK - active.pending.len());
+            active.pending.extend_from_slice(head);
+            rest = tail;
+            let block = std::mem::replace(&mut active.pending, Vec::with_capacity(PCM_BLOCK));
+            progress.enqueue(PCM_BLOCK);
+            permit.send(Input::Pcm(block));
+        }
+        active.pending.extend_from_slice(rest);
         active.received += frame.samples;
         Ok(json!(stt::Ack {
             session: frame.session,
@@ -624,7 +672,7 @@ impl Provider {
     async fn end(&self, params: Value) -> Result<Value, String> {
         let end: stt::End = read(params)?;
         let begin = Instant::now();
-        let (send, progress, tail) = {
+        let (send, progress, tail, queue_wait) = {
             let mut state = lock_state(&self.0);
             let active = state.active.as_mut().ok_or("unknown_session")?;
             if active.offer.session != end.session || active.received != end.samples {
@@ -634,13 +682,15 @@ impl Provider {
                 active.send.take().ok_or("already_finalizing")?,
                 active.progress.clone(),
                 std::mem::take(&mut active.pending),
+                active.queue_wait,
             )
         };
         let (reply, result) = oneshot::channel();
         let finished = tokio::time::timeout(std::time::Duration::from_millis(3800), async {
             if !tail.is_empty() {
+                let permit = send.reserve().await.map_err(|_| "cancelled")?;
                 progress.enqueue(tail.len());
-                send.send(Input::Pcm(tail)).await.map_err(|_| "cancelled")?;
+                permit.send(Input::Pcm(tail));
             }
             send.send(Input::End(reply))
                 .await
@@ -668,6 +718,7 @@ impl Provider {
                     state.active.take();
                     let stats = json!({"event":"stt_final","mode":"stream","samples":end.samples,
                         "session":end.session,"queued_peak_ms":progress.peak.load(Ordering::Relaxed) / 16,
+                        "queue_wait_us":queue_wait.as_micros(),
                         "before_flush_us":finish_started.duration_since(begin).as_micros(),
                         "end_us":begin.elapsed().as_micros()});
                     eprintln!("{stats}");
@@ -708,7 +759,7 @@ impl Provider {
 impl Plugin for Provider {
     fn request(&self, method: &str, params: Value) -> Response<'_> {
         match method {
-            stt::FEED => Box::pin(async move { self.feed(params) }),
+            stt::FEED => Box::pin(self.feed(params)),
             stt::OPEN => Box::pin(async move {
                 let offer: stt::Open = read(params)?;
                 if offer.supported() {
@@ -1008,6 +1059,7 @@ mod lifecycle_tests {
         };
         provider
             .feed(json!({"session":1,"offset":0,"samples":1,"pcm":"AAA="}))
+            .await
             .unwrap();
         let first = provider.clone();
         let pending =
@@ -1034,6 +1086,7 @@ mod lifecycle_tests {
         assert_eq!(
             provider
                 .feed(json!({"session":2,"offset":0,"samples":1,"pcm":"AAA="}))
+                .await
                 .unwrap()["received"],
             1
         );
@@ -1066,14 +1119,15 @@ mod lifecycle_tests {
         }
     }
 
-    #[test]
-    fn failed_replacement_preserves_the_accepted_stream() {
+    #[tokio::test]
+    async fn failed_replacement_preserves_the_accepted_stream() {
         let (provider, _paused) = ready_provider();
         provider.open(open(1)).unwrap();
         assert_eq!(provider.open(open(2)).unwrap_err(), "decoder_busy");
         assert_eq!(
             provider
                 .feed(json!({"session":1,"offset":0,"samples":1,"pcm":"AAA="}))
+                .await
                 .unwrap()["received"],
             1
         );
@@ -1090,21 +1144,100 @@ mod lifecycle_tests {
         assert!(state.model_state == ModelState::Failed);
     }
 
-    #[test]
-    fn full_queue_invalidates_only_the_old_session() {
-        let (provider, jobs) = ready_provider();
+    async fn fill_queue(
+        provider: &Provider,
+        jobs: &std_mpsc::Receiver<Job>,
+    ) -> (mpsc::Receiver<Input>, Arc<StreamProgress>) {
         provider.open(open(1)).unwrap();
-        let Job::Stream(_paused, old, _, _) = jobs.recv().unwrap() else {
-            panic!("expected stream")
+        let Job::Stream(input, old, _, _) = jobs.try_recv().unwrap() else {
+            panic!("expected stream");
         };
-        let frame = stt::Audio::from_pcm(1, 0, &[0; PCM_BLOCK]).unwrap().pcm;
         for i in 0..PCM_QUEUE {
-            provider
-                .feed(json!({"session":1,"offset":i*PCM_BLOCK,"samples":PCM_BLOCK,"pcm":frame}))
-                .unwrap();
+            let frame =
+                stt::Audio::from_pcm(1, (i * PCM_BLOCK) as u32, &[i as i16; PCM_BLOCK]).unwrap();
+            provider.request(stt::FEED, json!(frame)).await.unwrap();
         }
-        let failed = provider.feed(json!({"session":1,"offset":PCM_QUEUE*PCM_BLOCK,
-                                         "samples":PCM_BLOCK,"pcm":frame}));
+        (input, old)
+    }
+
+    #[tokio::test]
+    async fn burst_waits_for_the_whole_frame_and_preserves_pcm() {
+        let (provider, jobs) = ready_provider();
+        let (mut input, progress) = fill_queue(&provider, &jobs).await;
+        let offset = (PCM_QUEUE * PCM_BLOCK) as u32;
+        let tail = stt::Audio::from_pcm(1, offset, &[41; 321]).unwrap();
+        provider.request(stt::FEED, json!(tail)).await.unwrap();
+        let next = stt::Audio::from_pcm(1, offset + 321, &[42; 1599]).unwrap();
+        let mut pending = provider.request(stt::FEED, json!(next));
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), &mut pending)
+                    .await
+                    .is_err()
+            );
+            let Some(Input::Pcm(samples)) = input.recv().await else {
+                panic!("expected audio")
+            };
+            progress.dequeue(samples.len());
+            received.extend(samples);
+        }
+        let ack = pending
+            .await
+            .expect("a short burst must not cancel the stream");
+        assert_eq!(ack["received"], offset + 1920);
+        while let Ok(Input::Pcm(samples)) = input.try_recv() {
+            progress.dequeue(samples.len());
+            received.extend(samples);
+        }
+        let mut expected = Vec::new();
+        for i in 0..PCM_QUEUE {
+            expected.extend([i as i16; PCM_BLOCK]);
+        }
+        expected.extend([41; 321]);
+        expected.extend([42; 1599]);
+        assert_eq!(received, expected);
+        assert_eq!(progress.queued.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.peak.load(Ordering::Relaxed), PCM_QUEUE * PCM_BLOCK);
+    }
+
+    #[tokio::test]
+    async fn cancellation_wakes_a_blocked_feed_and_spares_the_next_stream() {
+        let (provider, jobs) = ready_provider();
+        let (_paused, _) = fill_queue(&provider, &jobs).await;
+        let frame =
+            stt::Audio::from_pcm(1, (PCM_QUEUE * PCM_BLOCK) as u32, &[0; PCM_BLOCK]).unwrap();
+        let mut pending = provider.request(stt::FEED, json!(frame));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut pending)
+                .await
+                .is_err()
+        );
+        provider
+            .request(stt::CANCEL, json!({"session":1}))
+            .await
+            .unwrap();
+        provider.open(open(2)).unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(100), pending)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err(), "cancelled");
+        let fresh = stt::Audio::from_pcm(2, 0, &[1; PCM_BLOCK]).unwrap();
+        assert_eq!(
+            provider.request(stt::FEED, json!(fresh)).await.unwrap()["received"],
+            PCM_BLOCK
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_decoder_invalidates_only_the_old_session() {
+        let (provider, jobs) = ready_provider();
+        let (_paused, old) = fill_queue(&provider, &jobs).await;
+        let frame = stt::Audio::from_pcm(1, 0, &[0; PCM_BLOCK]).unwrap().pcm;
+        let failed = provider
+            .feed(json!({"session":1,"offset":PCM_QUEUE*PCM_BLOCK,
+                                         "samples":PCM_BLOCK,"pcm":frame}))
+            .await;
         assert_eq!(failed.unwrap_err(), "pcm_queue_overflow");
         assert!(old.cancelled.load(Ordering::Acquire));
         assert_eq!(old.queued.load(Ordering::Relaxed), PCM_QUEUE * PCM_BLOCK);
@@ -1113,12 +1246,14 @@ mod lifecycle_tests {
         assert_eq!(
             provider
                 .feed(json!({"session":1,"offset":0,"samples":PCM_BLOCK,"pcm":frame}))
+                .await
                 .unwrap_err(),
             "unexpected_offset_or_session"
         );
         assert_eq!(
             provider
                 .feed(json!({"session":2,"offset":0,"samples":PCM_BLOCK,"pcm":frame}))
+                .await
                 .unwrap()["received"],
             PCM_BLOCK
         );
