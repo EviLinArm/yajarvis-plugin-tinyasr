@@ -296,6 +296,7 @@ fn migrate(data: &Path, root: &Path, weights: &Weights) -> io::Result<()> {
     Ok(())
 }
 
+#[cold]
 pub fn reconcile(data: &Path, weights: &Weights) -> io::Result<()> {
     let Some(root) = models(data) else {
         return Ok(());
@@ -335,6 +336,7 @@ pub fn record(data: &Path, paths: &[PathBuf; 2]) -> io::Result<()> {
 }
 
 // Never recurse through arbitrary directories, even inside our own namespace.
+#[cold]
 pub fn uninstall(data: &Path) -> io::Result<()> {
     let Some(root) = models(data) else {
         return Ok(());

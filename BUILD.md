@@ -19,6 +19,8 @@ rustup target add aarch64-unknown-linux-musl
 
 ## Проверка на ПК
 
+[Сравнение с 1.0.0](SIZE.md) содержит размеры сборок, замеры задержки и команды для парного теста на одинаковых записях.
+
 ```powershell
 .\Get-Models.ps1
 cargo test --locked

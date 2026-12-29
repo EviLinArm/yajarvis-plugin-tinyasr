@@ -2,6 +2,7 @@ use config::{Config, MODEL, Tuning, Weights};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process, streaming_stt as stt};
 use serde::de::DeserializeOwned;
 use std::{
+    fmt::{self, Write as _},
     io,
     path::PathBuf,
     sync::{
@@ -29,6 +30,16 @@ const PCM_BLOCK: usize = 640;
 const PCM_QUEUE: usize = 24;
 // Stay well inside Classic's 2 s per-Feed deadline even if the worker stalls.
 const PCM_WAIT: Duration = Duration::from_millis(750);
+
+/// Panel precision is 0.1 ms. Keep the original microseconds in the RPC statistics.
+struct Millis(u64);
+
+impl fmt::Display for Millis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tenths = self.0.saturating_add(50) / 100;
+        write!(f, "{}.{}", tenths / 10, tenths % 10)
+    }
+}
 
 type TextResult = Result<String, String>;
 type TextReply = oneshot::Sender<Result<(String, Instant), String>>;
@@ -236,6 +247,7 @@ impl Provider {
         Self(state, None)
     }
 
+    #[cold]
     fn weights_status(&self) -> Value {
         let state = lock_state(&self.0);
         let mut message = match &state.loaded_weights {
@@ -246,11 +258,12 @@ impl Provider {
             }
             None => "Веса не загружены.".into(),
         };
-        let tuning = state.config.tuning.clone();
-        message.push_str(&format!(
+        let tuning = &state.config.tuning;
+        let _ = write!(
+            message,
             " Потоки для следующей реплики — {}. Пауза TinyASR — {} мс.",
             tuning.threads, tuning.pause_ms
-        ));
+        );
         message.push_str(match state.model_state {
             ModelState::Checking => " Проверяю контрольные суммы.",
             ModelState::Loading => " Загружаю модель.",
@@ -263,15 +276,17 @@ impl Provider {
             ModelState::Failed => " Проверьте файлы и повторите применение.",
             ModelState::Stopped => " Декодер остановлен.",
         });
-        message.push_str(&format!(
+        let _ = write!(
+            message,
             " TinyASR {}. Язык следующей реплики — {:?}.",
             env!("CARGO_PKG_VERSION"),
             tuning.language,
-        ));
+        );
         if let Some((language, threads)) = &state.last_request {
-            message.push_str(&format!(
+            let _ = write!(
+                message,
                 " Последний запрос получен через Streaming, язык {language}, потоки {threads}."
-            ));
+            );
         }
         if state.model_state == ModelState::Ready
             && state.loaded_weights.as_ref() != Some(&state.config.weights)
@@ -280,22 +295,20 @@ impl Provider {
         }
 
         if let Some(error) = &state.config_error {
-            message.push_str(&format!(" Проверьте настройки. {error}"));
+            let _ = write!(message, " Проверьте настройки. {error}");
         } else if let Some(error) = &state.load_error {
             if state.model_state == ModelState::Ready {
                 message.push_str(
                     " Выбранные веса не применены. Распознавание работает с указанной выше парой.",
                 );
             } else {
-                message.push_str(&format!(" Ошибка — {error}."));
+                let _ = write!(message, " Ошибка — {error}.");
             }
         }
         let route = state
             .download_route
             .map_or("Маршрут недоступен", download::RouteKind::label);
-        message.push_str(&format!(
-            " Маршрут загрузки (последняя проверка) — {route}."
-        ));
+        let _ = write!(message, " Маршрут загрузки (последняя проверка) — {route}.");
         if state.storage_warning {
             message.push_str(" Не удалось завершить перенос весов. Проверьте файлы до удаления плагина и создания копии YaJarvis.");
         } else if state.weights_source == Some("собственные файлы") {
@@ -307,19 +320,22 @@ impl Provider {
             message.push(' ');
             message.push_str(status);
         }
-        message.push_str(&format!(
+        let _ = write!(
+            message,
             " Профиль Streaming — {}. Подсказок в словаре — {}.",
             tuning.quality.label(),
             tuning.dictionary.len()
-        ));
+        );
         if let Some(stats) = &state.last_stream {
-            let outcome = if let Some(us) = stats["end_us"].as_u64() {
+            let _ = write!(message, " Последний поток №{} — ", stats["session"]);
+            if let Some(us) = stats["end_us"].as_u64() {
                 let before = stats["before_flush_us"].as_u64().unwrap_or_default();
-                format!(
-                    "после конца записи до результата {:.1} мс, из них до начала финальной обработки {:.1} мс",
-                    us as f64 / 1000.,
-                    before as f64 / 1000.
-                )
+                let _ = write!(
+                    message,
+                    "после конца записи до результата {} мс, из них до начала финальной обработки {} мс",
+                    Millis(us),
+                    Millis(before)
+                );
             } else {
                 let reason = match stats["reason"].as_str() {
                     Some("host_cancel") => "отмена от YaJarvis",
@@ -329,7 +345,8 @@ impl Provider {
                     Some("shutdown") => "плагин остановлен",
                     _ => "ошибка декодирования",
                 };
-                format!(
+                let _ = write!(
+                    message,
                     "{} во время {}",
                     reason,
                     if stats["stage"] == "end" {
@@ -337,15 +354,14 @@ impl Provider {
                     } else {
                         "приёма звука"
                     }
-                )
-            };
-            message.push_str(&format!(
-                " Последний поток №{} — {}. Аудио {} мс, пик очереди {} мс.",
-                stats["session"],
-                outcome,
+                );
+            }
+            let _ = write!(
+                message,
+                ". Аудио {} мс, пик очереди {} мс.",
                 stats["samples"].as_u64().unwrap_or(0) / 16,
                 stats["queued_peak_ms"]
-            ));
+            );
         }
         json!({ "message": message, "ready": state.model_state == ModelState::Ready, "last_stream":state.last_stream })
     }
@@ -906,6 +922,25 @@ mod lifecycle_tests {
         let state = lock_state(&provider.0);
         assert!(state.loaded_weights.as_ref() == Some(&Weights::default()));
         assert!(state.model_state == ModelState::Ready);
+    }
+
+    #[test]
+    fn panel_rounds_times_without_changing_stream_statistics() {
+        assert_eq!(Millis(49).to_string(), "0.0");
+        assert_eq!(Millis(50).to_string(), "0.1");
+        assert_eq!(Millis(999_999).to_string(), "1000.0");
+        let stats = json!({"session":5, "end_us":123456, "before_flush_us":937, "samples":32000, "queued_peak_ms":240});
+        let state = State {
+            last_stream: Some(stats.clone()),
+            ..State::default()
+        };
+        let provider = Provider(Arc::new(Mutex::new(state)), None);
+        let status = provider.weights_status();
+        let message = status["message"].as_str().unwrap();
+        assert!(message.contains("до результата 123.5 мс"));
+        assert!(message.contains("до начала финальной обработки 0.9 мс"));
+        assert!(message.contains("Аудио 2000 мс, пик очереди 240 мс."));
+        assert_eq!(status["last_stream"], stats);
     }
 
     #[test]

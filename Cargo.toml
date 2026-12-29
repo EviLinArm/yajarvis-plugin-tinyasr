@@ -13,7 +13,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "macros", "
 
 [package]
 name = "tinyasr-classic"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -26,7 +26,13 @@ tinyasr = { path = "vendor/tinyasr" }
 sha2 = "=0.10.9"
 flate2 = "=1.1.11"
 fs2 = "=0.4.3"
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "socks"] }
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["client-legacy", "tokio"] }
+iri-string = { version = "=0.7.17", default-features = false, features = ["alloc"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tower-service = "=0.3.3"
+webpki-roots = "=1.0.12"
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))'.dependencies]
 dlmalloc = { version = "=0.2.14", features = ["global"] }
@@ -35,3 +41,16 @@ dlmalloc = { version = "=0.2.14", features = ["global"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Keep the decoder, PCM path and runtime at the normal release optimization level.
+[profile.release.package.hyper]
+opt-level = "s"
+
+[profile.release.package.rustls]
+opt-level = "s"
+
+[profile.release.package.rustls-webpki]
+opt-level = "s"
+
+[profile.release.package.flate2]
+opt-level = "s"

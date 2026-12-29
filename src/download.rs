@@ -1,8 +1,9 @@
 use crate::config::{PinnedAsset, Weights, downloaded_dir, standard_assets};
 use crate::storage;
 use flate2::read::MultiGzDecoder;
+use https::{Archive, Reply};
+use hyper::Uri;
 use jarvis_plugin_sdk::{Value, process::HostLink};
-use reqwest::{Client, Proxy, Response, Url, header, redirect};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -10,9 +11,11 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
+
+mod https;
 
 const APP_RESERVE: u64 = 8 << 20;
 const RAM_RESERVE: u64 = 128 << 20;
@@ -50,6 +53,7 @@ pub(crate) enum DownloadError {
 }
 
 impl DownloadError {
+    #[cold]
     pub fn message(self) -> String {
         match self {
             Self::RouteUnavailable => {
@@ -89,7 +93,11 @@ type Result<T> = std::result::Result<T, DownloadError>;
 
 pub(crate) enum Route {
     Direct,
-    Vpn(Box<Proxy>),
+    Vpn {
+        proxy: Uri,
+        user: String,
+        password: String,
+    },
 }
 
 impl Route {
@@ -122,10 +130,14 @@ impl Route {
                 .filter(|s| (1..=255).contains(&s.len()))
                 .ok_or(DownloadError::RouteUnavailable)
         };
-        let proxy = Proxy::all(format!("socks5h://{endpoint}"))
-            .map_err(|_| DownloadError::RouteUnavailable)?
-            .basic_auth(credential("user")?, credential("pass")?);
-        Ok(Self::Vpn(Box::new(proxy)))
+        let proxy = format!("http://{endpoint}/")
+            .parse()
+            .map_err(|_| DownloadError::RouteUnavailable)?;
+        Ok(Self::Vpn {
+            proxy,
+            user: credential("user")?.into(),
+            password: credential("pass")?.into(),
+        })
     }
 
     pub(crate) async fn query(host: &HostLink, vpn_only: bool) -> Result<Self> {
@@ -139,38 +151,16 @@ impl Route {
     pub(crate) fn kind(&self) -> RouteKind {
         match self {
             Self::Direct => RouteKind::Direct,
-            Self::Vpn(_) => RouteKind::Vpn,
+            Self::Vpn { .. } => RouteKind::Vpn,
         }
     }
 
-    fn client(self, expected: RouteKind) -> Result<Client> {
+    fn require(self, expected: RouteKind) -> Result<Self> {
         if self.kind() != expected {
             return Err(DownloadError::RouteChanged);
         }
-        let mut builder = Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .redirect(redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(110));
-        if let Self::Vpn(proxy) = self {
-            builder = builder.proxy(*proxy);
-        }
-        builder.build().map_err(|_| DownloadError::RouteUnavailable)
+        Ok(self)
     }
-}
-
-fn check_url(url: &Url) -> Result<()> {
-    if url.scheme() != "https"
-        || url.port_or_known_default() != Some(443)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.host_str(), Some("huggingface.co" | "us.aws.cdn.hf.co"))
-    {
-        return Err(DownloadError::Source);
-    }
-    Ok(())
 }
 
 async fn fetch(
@@ -178,29 +168,15 @@ async fn fetch(
     vpn_only: bool,
     expected: RouteKind,
     asset: &PinnedAsset,
-) -> Result<Response> {
-    let mut url = Url::parse(&asset.url).map_err(|_| DownloadError::Source)?;
+) -> Result<Archive> {
+    let mut uri = asset.url.parse().map_err(|_| DownloadError::Source)?;
+    let tls = https::tls()?;
     for _ in 0..=MAX_REDIRECTS {
-        check_url(&url)?;
-        // Resolve again before every HTTP request, including redirects and retries.
-        let client = Route::query(host, vpn_only).await?.client(expected)?;
-        let response = client
-            .get(url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .send()
-            .await
-            .map_err(|_| DownloadError::Transfer)?;
-        if response.status().is_redirection() {
-            let next = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or(DownloadError::Source)?;
-            url = url.join(next).map_err(|_| DownloadError::Source)?;
-        } else if response.status() == reqwest::StatusCode::OK {
-            return Ok(response);
-        } else {
-            return Err(DownloadError::Transfer);
+        // Never reuse a route after a redirect or retry.
+        let route = Route::query(host, vpn_only).await?.require(expected)?;
+        match https::get(&uri, route, &tls).await? {
+            Reply::Redirect(next) => uri = next,
+            Reply::Ready(body) => return Ok(body),
         }
     }
     Err(DownloadError::Source)
@@ -338,23 +314,19 @@ impl Drop for Staging {
 }
 
 async fn send_archive(
-    mut response: Response,
+    mut response: Archive,
     asset: &PinnedAsset,
     chunks: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     if response
-        .content_length()
+        .length()
         .is_some_and(|size| size != asset.gzip_bytes)
     {
         return Err(DownloadError::InvalidWeights);
     }
     let mut digest = Sha256::new();
     let mut size = 0;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| DownloadError::Transfer)?
-    {
+    while let Some(chunk) = response.chunk().await? {
         size += chunk.len() as u64;
         if size > asset.gzip_bytes {
             return Err(DownloadError::InvalidWeights);
@@ -433,7 +405,7 @@ fn expand(stage: &Staging, asset: &PinnedAsset, pending: mpsc::Receiver<Vec<u8>>
 }
 
 async fn receive(
-    response: Response,
+    response: Archive,
     stage: Arc<Staging>,
     asset: &'static PinnedAsset,
 ) -> Result<()> {
@@ -449,6 +421,7 @@ async fn receive(
     transfer
 }
 
+#[cold]
 fn prepare(weights: &Weights, dirs: &[PathBuf; 2]) -> Result<Option<(Staging, PathBuf)>> {
     let data_home = &dirs[0];
     let (root, temporary) = weights
@@ -543,13 +516,13 @@ mod tests {
     }
 
     #[test]
-    fn route_and_redirect_rules_fail_closed() {
+    fn route_rules_fail_closed() {
         assert!(matches!(Route::parse(json!({}), false), Ok(Route::Direct)));
         assert!(matches!(
             Route::parse(json!({}), true),
             Err(DownloadError::VpnRequired)
         ));
-        assert!(Route::Direct.client(RouteKind::Vpn).is_err());
+        assert!(Route::Direct.require(RouteKind::Vpn).is_err());
         for reply in [
             json!(null),
             json!({"error":"denied"}),
@@ -557,15 +530,6 @@ mod tests {
             json!({"socks":"127.0.0.1:1080","user":"u"}),
         ] {
             assert!(Route::parse(reply, false).is_err());
-        }
-        assert!(check_url(&Url::parse("https://us.aws.cdn.hf.co/example").unwrap()).is_ok());
-        for url in [
-            "http://huggingface.co/example",
-            "https://huggingface.co.example.org/",
-            "https://huggingface.co:444/",
-            "https://user@huggingface.co/",
-        ] {
-            assert!(check_url(&Url::parse(url).unwrap()).is_err());
         }
     }
 
