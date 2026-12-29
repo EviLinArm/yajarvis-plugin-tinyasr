@@ -1,4 +1,5 @@
-use crate::config::{PinnedAsset, downloaded_dir, standard_assets};
+use crate::config::{PinnedAsset, Weights, downloaded_dir, standard_assets};
+use crate::storage;
 use flate2::read::MultiGzDecoder;
 use jarvis_plugin_sdk::{Value, process::HostLink};
 use reqwest::{Client, Proxy, Response, Url, header, redirect};
@@ -13,7 +14,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const APP_RESERVE: u64 = 3 << 20;
+const APP_RESERVE: u64 = 8 << 20;
 const RAM_RESERVE: u64 = 128 << 20;
 const OWNER_FILE: &str = ".owner";
 const MAX_REDIRECTS: usize = 4;
@@ -42,13 +43,14 @@ pub(crate) enum DownloadError {
     Transfer,
     InvalidWeights,
     Storage,
-    Space,
+    Busy,
+    Space { free: u64, required: u64 },
     Memory,
     CacheExists,
 }
 
 impl DownloadError {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
         match self {
             Self::RouteUnavailable => {
                 "Маршрут недоступен. Проверьте Сеть → VPN и разрешение плагина, затем повторите."
@@ -69,8 +71,9 @@ impl DownloadError {
             Self::Storage => {
                 "Запись в каталог весов не удалась. Проверьте свободное место и доступность каталога."
             }
-            Self::Space => {
-                "Недостаточно места для загрузки весов. Используйте установщик на ПК или освободите место."
+            Self::Busy => "Другая установка уже идёт. Дождитесь её завершения.",
+            Self::Space { free, required } => {
+                return format!("Свободно {free} байт. Нужно {required} байт с резервом 8 МиБ. Не хватает {} байт.", required - free);
             }
             Self::Memory => {
                 "Недостаточно запаса памяти для загрузки во временный каталог. Выберите постоянное хранилище."
@@ -78,7 +81,7 @@ impl DownloadError {
             Self::CacheExists => {
                 "В каталоге загрузок уже есть непроверенная копия. Используйте ручную установку или установщик на ПК."
             }
-        }
+        }.into()
     }
 }
 
@@ -203,6 +206,21 @@ async fn fetch(
     Err(DownloadError::Source)
 }
 
+fn check_budget(free: u64, remaining: u64) -> Result<()> {
+    let required = remaining.saturating_add(APP_RESERVE);
+    if free < required {
+        return Err(DownloadError::Space { free, required });
+    }
+    Ok(())
+}
+
+fn check_space(root: &Path, remaining: u64) -> Result<()> {
+    check_budget(
+        fs2::available_space(root).map_err(|_| DownloadError::Storage)?,
+        remaining,
+    )
+}
+
 struct Staging {
     path: PathBuf,
     _lock: File,
@@ -219,23 +237,26 @@ fn remove_staging(path: &Path) {
     let _ = fs::remove_dir(path);
 }
 
-fn clear_interrupted_staging(root: &Path, owner: &str) -> Result<()> {
+pub(crate) fn clear_interrupted_staging(root: &Path, owner: &str) -> Result<()> {
     for entry in fs::read_dir(root)
         .map_err(|_| DownloadError::Storage)?
         .flatten()
     {
         let name = entry.file_name();
-        let Some((pid, nonce)) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(".tinyasr-v2-"))
-            .and_then(|name| name.split_once('-'))
-        else {
-            continue;
-        };
-        if pid.parse::<u32>().is_err()
-            || nonce.parse::<u128>().is_err()
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-        {
+        let Some(name) = name.to_str() else { continue };
+        let download = name
+            .strip_prefix(".tinyasr-v2-")
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(pid, nonce)| {
+                pid.parse::<u32>().is_ok() && nonce.parse::<u128>().is_ok()
+            });
+        // The PC installer and migration hold the same exclusive lock.
+        let interrupted = owner == storage::owner()
+            && (name
+                .strip_prefix(".tinyasr-install.")
+                .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                || name.strip_prefix(".migrate-") == Some(crate::config::revision()));
+        if !(download || interrupted) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let path = entry.path();
@@ -267,18 +288,20 @@ fn clear_interrupted_staging(root: &Path, owner: &str) -> Result<()> {
 
 impl Staging {
     fn new(root: &Path, temporary: bool, lock: File, data_home: &Path) -> Result<Self> {
-        let identity = data_home
-            .canonicalize()
-            .map_err(|_| DownloadError::Storage)?;
-        let owner = format!(
-            "tinyasr-classic/v2:{:x}",
-            Sha256::digest(identity.as_os_str().as_encoded_bytes())
-        );
+        let owner = if !temporary && storage::models(data_home).as_deref() == Some(root) {
+            storage::owner()
+        } else {
+            let identity = data_home
+                .canonicalize()
+                .map_err(|_| DownloadError::Storage)?;
+            format!(
+                "tinyasr-classic/v2:{:x}",
+                Sha256::digest(identity.as_os_str().as_encoded_bytes())
+            )
+        };
         clear_interrupted_staging(root, &owner)?;
         let peak: u64 = standard_assets().iter().map(|asset| asset.bytes).sum();
-        if fs2::available_space(root).map_err(|_| DownloadError::Storage)? < peak + APP_RESERVE {
-            return Err(DownloadError::Space);
-        }
+        check_space(root, peak)?;
         if temporary {
             let info = fs::read_to_string("/proc/meminfo").map_err(|_| DownloadError::Memory)?;
             let available = info.lines().find_map(|line| {
@@ -381,12 +404,17 @@ fn expand(stage: &Staging, asset: &PinnedAsset, pending: mpsc::Receiver<Vec<u8>>
     let mut digest = Sha256::new();
     let mut buffer = [0u8; TRANSFER_CHUNK];
     let mut size = 0;
+    let mut next_check = 0;
     loop {
         let count = decoder
             .read(&mut buffer)
             .map_err(|_| DownloadError::InvalidWeights)?;
         if count == 0 {
             break;
+        }
+        if size >= next_check {
+            check_space(&stage.path, asset.bytes - size)?;
+            next_check = size + (1 << 20);
         }
         size += count as u64;
         if size > asset.bytes {
@@ -421,28 +449,54 @@ async fn receive(
     transfer
 }
 
-pub(crate) async fn install(
-    host: &HostLink,
-    vpn_only: bool,
-    route: RouteKind,
-    root: &Path,
-    temporary: bool,
-    data_home: &Path,
-) -> Result<()> {
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(data_home.join(".tinyasr-v2.lock"))
-        .map_err(|_| DownloadError::Storage)?;
-    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| DownloadError::Storage)?;
+fn prepare(weights: &Weights, dirs: &[PathBuf; 2]) -> Result<Option<(Staging, PathBuf)>> {
+    let data_home = &dirs[0];
+    let (root, temporary) = weights
+        .download_root(data_home)
+        .map_err(|_| DownloadError::Memory)?;
+    let lock = storage::lock(data_home).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock => DownloadError::Busy,
+        _ => DownloadError::Storage,
+    })?;
+    // A PC installer may have finished between the first probe and this lock.
+    if weights.verify(data_home, &dirs[1]).is_ok() {
+        return Ok(None);
+    }
+    let managed = if temporary {
+        None
+    } else {
+        storage::models(data_home)
+    };
+    if let Some(path) = &managed {
+        storage::create(path).map_err(|_| DownloadError::Storage)?;
+    }
+    let root = managed.as_deref().unwrap_or(root);
     let target = downloaded_dir(root);
     match target.symlink_metadata() {
         Ok(_) => return Err(DownloadError::CacheExists),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(DownloadError::Storage),
     }
-    let stage = Arc::new(Staging::new(root, temporary, lock, data_home)?);
+    Ok(Some((
+        Staging::new(root, temporary, lock, data_home)?,
+        target,
+    )))
+}
+
+pub(crate) async fn install(
+    host: &HostLink,
+    vpn_only: bool,
+    route: RouteKind,
+    weights: Weights,
+    dirs: [PathBuf; 2],
+) -> Result<()> {
+    let prepared = tokio::task::spawn_blocking(move || prepare(&weights, &dirs))
+        .await
+        .map_err(|_| DownloadError::Storage)??;
+    let Some((stage, target)) = prepared else {
+        return Ok(());
+    };
+    let stage = Arc::new(stage);
     for asset in standard_assets() {
         let transfer = || async {
             let response = fetch(host, vpn_only, route, asset).await?;
@@ -455,7 +509,18 @@ pub(crate) async fn install(
             transfer().await?;
         }
     }
+    check_space(&stage.path, 0)?;
+    #[cfg(unix)]
+    File::open(&stage.path)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| DownloadError::Storage)?;
     fs::rename(&stage.path, &target).map_err(|_| DownloadError::Storage)?;
+    #[cfg(unix)]
+    if let Some(parent) = target.parent() {
+        File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| DownloadError::Storage)?;
+    }
     Ok(())
 }
 
@@ -464,6 +529,18 @@ mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
     use jarvis_plugin_sdk::json;
+
+    #[test]
+    fn reserve_covers_remaining_bytes_and_final_publication() {
+        let pair: u64 = standard_assets().iter().map(|a| a.bytes).sum();
+        assert!(check_budget(pair + (8 << 20), pair).is_ok());
+        assert!(matches!(
+            check_budget(pair + (8 << 20) - 1, pair),
+            Err(DownloadError::Space { .. })
+        ));
+        assert!(check_budget((8 << 20) - 1, 0).is_err());
+        assert!(check_budget(8 << 20, 0).is_ok());
+    }
 
     #[test]
     fn route_and_redirect_rules_fail_closed() {

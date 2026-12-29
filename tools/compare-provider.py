@@ -99,6 +99,8 @@ def compare(args, corpus, rows):
                     await_ready=args.v2)
     new = tools.RPC(args.candidate, args.assets, mode_settings)
     baseline_label, candidate_label = ("0.5.0", "0.5.0-v2") if args.v2 else ("0.4.0", "0.5.0")
+    if args.review:
+        baseline_label, candidate_label = "before", "after"
     version = {baseline_label: old, candidate_label: new}
     full_modes = ("online", "context-1", "context-2", "context-4")
     with old, new:
@@ -128,7 +130,11 @@ def compare(args, corpus, rows):
                                 rpc.call("configure", dict(mode_settings, wav_decoder=decoder, wav_beam=int(beam or "1")))
                             start, cpu = time.perf_counter(), cpu_time(rpc)
                             if mode == "stream":
-                                text, end_ms = stream_result(rpc, s, pcm, lang, args.layout, args.pace)
+                                try:
+                                    text, end_ms = stream_result(rpc, s, pcm, lang, args.layout, args.pace)
+                                except AssertionError as error:
+                                    error.add_note(f"build={label}, iteration={iteration}, session={s}")
+                                    raise
                             else:
                                 text = rpc.call("stt.transcribe", wav_params(pcm, lang))["text"]
                                 end_ms = None
@@ -178,11 +184,15 @@ def main():
     parser.add_argument("--quiet",type=float,nargs="*",default=[])
     parser.add_argument("--layout",type=int,nargs="+",default=[640,320,319,512,1600,1])
     parser.add_argument("--pace",type=float,default=0.5,help="Input pacing relative to real time")
+    parser.add_argument("--review", action="store_true",
+                        help="Compare two current builds and check every WAV and PCM transcript")
     parser.add_argument("--v2", action="store_true", help="Compare 0.5.0 and 0.5.0-v2 in both WAV decoders")
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument("--wav-only",action="store_true")
     modes.add_argument("--stream-only",action="store_true")
     args=parser.parse_args()
+    if args.review:
+        args.v2 = True
     corpus=json.loads((args.fixtures/"references.json").read_text(encoding="utf-8-sig"))
     rows=[]
     init=compare(args,corpus,rows)
@@ -191,8 +201,15 @@ def main():
     summary(rows)
     paired = {}
     for row in rows:
-        if row["mode"]=="stream" and row["lang"]=="ru":
+        if args.review:
+            key = (row["sample"], row["lang"], row["iteration"], row["mode"], row["level"])
+            paired.setdefault(key, {})[row["version"]] = row["text"]
+        elif row["mode"]=="stream" and row["lang"]=="ru":
             paired.setdefault((row["sample"],row["iteration"]),set()).add(row["text"])
+    if args.review:
+        assert paired and all(p.keys() == {"before", "after"} and p["before"] == p["after"]
+                              for p in paired.values()), "Missing or different WAV/PCM transcripts"
+        return
     assert all(len(texts)==1 for texts in paired.values()), "Streaming returned different text"
 
 

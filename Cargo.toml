@@ -13,7 +13,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "macros", "
 
 [package]
 name = "tinyasr-classic"
-version = "0.5.0-v2"
+version = "0.5.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

@@ -1,9 +1,13 @@
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::path::Path;
 
 pub const RATE: usize = 16_000;
+#[cfg(test)]
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+#[cfg(test)]
 pub fn read(path: &Path) -> Result<Vec<i16>, String> {
     let stat = fs::metadata(path).map_err(|e| format!("WAV: {e}"))?;
     if stat.len() > MAX_BYTES {
@@ -38,6 +42,7 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
+#[cfg(test)]
 pub(crate) fn parse(b: &[u8]) -> Result<Vec<i16>, String> {
     Ok(samples(pcm_bytes(b)?).collect())
 }

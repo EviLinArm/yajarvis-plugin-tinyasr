@@ -257,6 +257,14 @@ def main():
         assert "Веса применены" in panel(unloaded, "apply-weights")
         assert unloaded.call("stt.transcribe", dict(rate=16000, format="wav",
                               audio_b64=silence_wav(16000))) == {"text": ""}
+    # Missing user files must not hide the working local fallback or prompt a download.
+    with RPC(binary, assets, {"asr_file": "absent.tzf", "asr_sha256": "0" * 64}) as fallback:
+        status = panel(fallback, "weights-status")
+        assert "Активные веса — en-ru-uk.tzf" in status
+        assert "не применены" in status and "missing_weights" not in status
+        assert fallback.network_calls == 0
+        fallback.call("configure", defaults)
+        assert "не применены" not in panel(fallback, "weights-status")
     live_settings_test(binary, assets, legacy)
     test_modes(binary, assets)
     sample = ROOT / "tests/fixtures/daylight-stars.wav"

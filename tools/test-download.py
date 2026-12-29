@@ -84,11 +84,12 @@ def assert_empty(path):
 
 
 def probe_rejections(binary):
+    # Match the completed request, not the initial route label in weights-status.
     errors = [
         ({"result": {}}, "Включите VPN"),
-        ({"result": {"error": "do-not-echo-error"}}, "Маршрут недоступен"),
-        ({"result": {"unexpected": True}}, "Маршрут недоступен"),
-        ({"error": "do-not-echo-permission"}, "Маршрут недоступен"),
+        ({"result": {"error": "do-not-echo-error"}}, "Маршрут недоступен. Проверьте Сеть"),
+        ({"result": {"unexpected": True}}, "Маршрут недоступен. Проверьте Сеть"),
+        ({"error": "do-not-echo-permission"}, "Маршрут недоступен. Проверьте Сеть"),
     ]
     for response, expected in errors:
         with tempfile.TemporaryDirectory() as directory:
@@ -101,6 +102,22 @@ def probe_rejections(binary):
         with RPC(binary, directory, await_ready=False, network=lambda _: {"result": {}}) as rpc:
             assert "Напрямую" in panel(rpc, "check-download-route")
             assert rpc.network_calls == 1
+
+
+def probe_installer_lock(binary):
+    if os.name != "posix":
+        return
+    import fcntl
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory)
+        with (path / ".tinyasr-v2.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with RPC(binary, path, await_ready=False, network=lambda _: {"result": {}}) as rpc:
+                panel(rpc, "install-weights")
+                await_message(rpc, "Другая установка уже идёт")
+                assert rpc.network_calls == 1
+                assert_empty(path)
 
 
 def run_proxy(binary, live):
@@ -139,8 +156,11 @@ def run_proxy(binary, live):
                     assert proxy.destinations == ["huggingface.co", "us.aws.cdn.hf.co"][:first_routes - 1]
                     result[f"proxy_connections_before_{marker}_failure"] = len(proxy.destinations)
                 proxy.destinations.clear()
+                data = Path(directory)/"jarvisd/plugins/tinyasr-classic/data"
+                data.mkdir(parents=True)
+                store = data/"models.tmp"
                 start = time.monotonic()
-                with RPC(binary, directory, {"vpn_only": True}, False, lambda _: proxy.reply(), env) as rpc:
+                with RPC(binary, data, {"vpn_only": True}, False, lambda _: proxy.reply(), env) as rpc:
                     assert "Через VPN YaJarvis" in panel(rpc, "check-download-route")
                     panel(rpc, "install-weights")
                     assert "уже идёт" in panel(rpc, "install-weights")
@@ -151,14 +171,19 @@ def run_proxy(binary, live):
                     assert proxy.destinations == ["huggingface.co", "us.aws.cdn.hf.co"] * 2
                     assert PASSWORD.decode() not in panel(rpc, "weights-status")
                 assets = json.loads((rpc_tools.ROOT / "model-manifest.json").read_text())["assets"]
-                cache, = Path(directory).glob("tinyasr-v2-*")
+                cache, = store.glob("tinyasr-v2-*")
+                assert (cache/".owner").read_text().startswith("tinyasr-classic/weights/")
+                assert (data/"model-info.json").is_file()
+                assert not any(p.stat().st_size > 8192 for p in data.rglob("*") if store not in p.parents and not p.is_symlink())
                 for asset in assets:
                     with (cache / asset["file"]).open("rb") as file:
                         assert hashlib.file_digest(file, "sha256").hexdigest() == asset["sha256"]
-                with RPC(binary, directory, {"vpn_only": True}) as rpc:
+                with RPC(binary, data, {"vpn_only": True}) as rpc:
                     panel(rpc, "install-weights")
                     assert await_message(rpc, "Проверенные стандартные веса уже активны")["ready"]
                     assert rpc.network_calls == 0
+                    rpc.call("uninstall")
+                assert not store.exists()
         finally:
             proxy.shutdown()
             thread.join()
@@ -173,13 +198,17 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve()
     probe_rejections(binary)
+    probe_installer_lock(binary)
     results = run_proxy(binary, args.live)
     if args.direct:
         with tempfile.TemporaryDirectory() as directory:
             start = time.monotonic()
-            with RPC(binary, directory, await_ready=False, network=lambda _: {"result": {}}) as rpc:
+            data = Path(directory)/"jarvisd/plugins/tinyasr-classic/data"
+            data.mkdir(parents=True)
+            with RPC(binary, data, await_ready=False, network=lambda _: {"result": {}}) as rpc:
                 panel(rpc, "install-weights")
                 assert await_message(rpc, "Стандартные веса применены", seconds=200)["ready"]
+                assert (data/"model-info.json").is_file()
                 results["direct_install_seconds"] = round(time.monotonic() - start, 3)
     print(json.dumps(results))
 

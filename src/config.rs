@@ -43,6 +43,10 @@ fn pinned(name: &str) -> &'static PinnedAsset {
         .expect("bundled model asset")
 }
 
+pub(crate) fn revision() -> &'static str {
+    &manifest().revision
+}
+
 pub(crate) fn standard_assets() -> &'static [PinnedAsset] {
     &manifest().assets
 }
@@ -278,6 +282,10 @@ impl Weights {
         (&self.asr.name, &self.vad.name)
     }
 
+    pub(crate) fn temporary(&self) -> bool {
+        self.storage == Storage::Temporary
+    }
+
     fn standard(&self) -> bool {
         self.asr == Asset::from(pinned("en-ru-uk.tzf"))
             && self.vad == Asset::from(pinned("silero_vad.onnx"))
@@ -288,6 +296,20 @@ impl Weights {
             "временный каталог"
         } else if !self.standard() || self.storage == Storage::Custom {
             "собственные файлы"
+        } else if path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == crate::storage::MODELS)
+        {
+            "data/models.tmp"
+        } else if path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "models")
+        {
+            "прежнее внешнее хранилище"
         } else if path.parent().and_then(Path::file_name)
             == downloaded_dir(Path::new(".")).file_name()
         {
@@ -303,27 +325,38 @@ impl Weights {
         }
     }
 
-    pub(crate) fn download_root<'a>(&self, dir: &'a Path) -> Result<(&'a Path, bool), String> {
+    pub(crate) fn check_download(&self) -> Result<(), String> {
         if !self.standard() || self.storage == Storage::Custom {
             return Err(
                 "Выбраны собственные веса. Установите их вручную или выберите стандартные файлы."
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    pub(crate) fn download_root<'a>(&self, dir: &'a Path) -> Result<(&'a Path, bool), String> {
+        self.check_download()?;
         if self.storage == Storage::Temporary {
             return Ok((temporary_root()?, true));
         }
         Ok((dir, false))
     }
 
+    pub(crate) fn verify_pair(
+        &self,
+        asr_dir: &Path,
+        vad_dir: &Path,
+    ) -> Result<[PathBuf; 2], String> {
+        Ok([
+            self.asr.verify(asr_dir, pinned("en-ru-uk.tzf"), 48 << 20)?,
+            self.vad
+                .verify(vad_dir, pinned("silero_vad.onnx"), 4 << 20)?,
+        ])
+    }
+
     pub fn verify(&self, dir: &Path, vad_dir: &Path) -> Result<[PathBuf; 2], String> {
-        let check = |asr_dir: &Path, vad_dir: &Path| {
-            Ok([
-                self.asr.verify(asr_dir, pinned("en-ru-uk.tzf"), 48 << 20)?,
-                self.vad
-                    .verify(vad_dir, pinned("silero_vad.onnx"), 4 << 20)?,
-            ])
-        };
+        let check = |asr_dir: &Path, vad_dir: &Path| self.verify_pair(asr_dir, vad_dir);
         let name = format!("tinyasr-{}", manifest().revision);
         if self.storage == Storage::Temporary {
             let root = temporary_root()?;
@@ -339,6 +372,31 @@ impl Weights {
                     Err(error)
                 }
             });
+        }
+        if self.standard() && self.storage != Storage::Custom {
+            // Preserve offline access if moving to models.tmp is blocked.
+            let mut failure = None;
+            for root in [
+                crate::storage::models(dir),
+                crate::storage::previous_root(dir),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(pair) = crate::storage::published(&root) {
+                    match check(&pair, &pair) {
+                        Ok(paths) => return Ok(paths),
+                        Err(e) => failure = Some(e),
+                    }
+                }
+            }
+            if let Some(error) = failure
+                && !dir.join(&self.asr.name).is_file()
+                && !dir.join(&name).is_dir()
+                && !downloaded_dir(dir).is_dir()
+            {
+                return Err(error);
+            }
         }
         let local = check(dir, vad_dir);
         if local.is_ok() || !self.standard() || self.storage == Storage::Custom {

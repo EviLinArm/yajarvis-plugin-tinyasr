@@ -957,7 +957,7 @@ version = "0.1.0"
 
 [[package]]
 name = "tinyasr-classic"
-version = "0.5.0-v2"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "dlmalloc",
