@@ -18,6 +18,18 @@ with bench["tools"].RPC(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
             session += 1
             text, _ = bench["stream_result"](rpc, session, audio, "ru", [1, 319, 511, 640, 1600], .2)
             assert bench["words"](text, "ru") == expected, (pause, text)
+    # The last digit may arrive several encoder steps after the first one.
+    # Replay the same PCM at normal cadence and as a burst of full frames.
+    rpc.call("configure", dict(quality="fast", threads=4, vad_pause_ms=768))
+    for name, number in [("fifteen", "15"), ("fifty", "50"), ("fifteen-thousand", "15000")]:
+        audio = bench["read_pcm"](root / f"tests/fixtures/{name}.pcm", 1)
+        for block, pace in [(640, 1), (1600, 0)]:
+            session += 1
+            text, _ = bench["stream_result"](rpc, session, audio, "ru", [block], pace)
+            assert text.split()[-1:] == [number], (name, block, text)
+            last = rpc.call("panel.action", {"action": "weights-status"})["last_stream"]
+            assert last["session"] == session and last["samples"] == len(audio) // 2
+            assert last["queue_wait_us"] >= 0
     rng = random.Random(384)
     noise = b"".join(rng.randint(-20, 20).to_bytes(2, "little", signed=True) for _ in range(16000))
     for profile in ("fast", "balanced", "accurate"):
@@ -52,4 +64,4 @@ with bench["tools"].RPC(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
         assert "15 мин " in text, text
     assert not rpc.network_calls
 assert all(not {"text", "pcm", "audio", "dictionary"}.intersection(e) for e in rpc.diagnostics)
-print("Final words, profile changes, privacy, silence and noise passed.")
+print("Final words, numbers, PCM bursts, profile changes, privacy, silence and noise passed.")

@@ -150,14 +150,33 @@ impl<'m> Online<'m> {
             // A fraction of a step can produce zero encoder output. Complete
             // whole steps instead. Never count speculative padding twice.
             let missing = target.saturating_sub(self.quiet) * CHUNK;
-            let needed = missing.next_multiple_of(LOOKAHEAD).min(3 * LOOKAHEAD);
-            let needed = if number {
-                (needed + 3 * LOOKAHEAD).min(MAX_PADDING)
+            let minimum = missing.next_multiple_of(LOOKAHEAD).min(3 * LOOKAHEAD);
+            let limit = if number {
+                (minimum + 3 * LOOKAHEAD).min(MAX_PADDING)
             } else {
-                needed
+                minimum
             };
-            for _ in (extra..needed).step_by(LOOKAHEAD) {
-                self.tokens.extend(self.stream.accept(&[0.0; LOOKAHEAD]));
+            for offset in (extra..limit).step_by(LOOKAHEAD) {
+                let new = self.stream.accept(&[0.0; LOOKAHEAD]);
+                // Keep the normal word-ending budget. Only shorten the extra
+                // digit look-ahead when the original word has grown and a
+                // whole subsequent step produced no token (15 can become 150).
+                if number
+                    && offset + LOOKAHEAD >= minimum
+                    && offset + LOOKAHEAD < limit
+                    && new.is_empty()
+                    && self.tokens.len() > before
+                {
+                    let current = self.output();
+                    if current.len() == words.len()
+                        && current.last().is_some_and(|word| {
+                            word.text.len() >= 2 && word.text.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    {
+                        return current;
+                    }
+                }
+                self.tokens.extend(new);
             }
             if self.tokens.len() == before {
                 words
