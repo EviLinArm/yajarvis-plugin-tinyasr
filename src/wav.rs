@@ -15,21 +15,16 @@ pub fn read(path: &Path) -> Result<Vec<i16>, String> {
 
 /// Restore usable levels in very quiet captured WAV only. Keep silence and near-zero
 /// noise below the gate, and leave ordinary PCM untouched.
-pub(crate) fn quiet_gain(pcm: &[i16]) -> f32 {
+pub(crate) fn quiet_gain(pcm: &[u8], peak_limit: u16) -> f32 {
     const PEAK_TARGET: u16 = 640;
-    let peak = pcm
-        .iter()
-        .map(|sample| sample.unsigned_abs())
-        .max()
-        .unwrap_or(0);
-    if !(24..512).contains(&peak) {
+    let peak = samples(pcm).map(i16::unsigned_abs).max().unwrap_or(0);
+    if !(24..peak_limit).contains(&peak) {
         return 1.0;
     }
-    let squares: u64 = pcm
-        .iter()
-        .map(|&sample| i64::from(sample).pow(2) as u64)
+    let squares: u64 = samples(pcm)
+        .map(|sample| i64::from(sample).pow(2) as u64)
         .sum();
-    if squares < 36 * pcm.len() as u64 {
+    if squares < 36 * (pcm.len() / 2) as u64 {
         return 1.0;
     }
     (f32::from(PEAK_TARGET) / f32::from(peak)).min(8.0)
@@ -44,6 +39,15 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
 }
 
 pub(crate) fn parse(b: &[u8]) -> Result<Vec<i16>, String> {
+    Ok(samples(pcm_bytes(b)?).collect())
+}
+
+pub(crate) fn samples(pcm: &[u8]) -> impl Iterator<Item = i16> {
+    pcm.chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+}
+
+pub(crate) fn pcm_bytes(b: &[u8]) -> Result<&[u8], String> {
     if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("WAV: expected RIFF/WAVE header".into());
     }
@@ -95,10 +99,7 @@ pub(crate) fn parse(b: &[u8]) -> Result<Vec<i16>, String> {
     if !format || data.is_empty() || data.len() % 2 != 0 {
         return Err("WAV: missing format or incomplete PCM sample".into());
     }
-    Ok(data
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
-        .collect())
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -121,11 +122,17 @@ mod tests {
 
     #[test]
     fn gain_is_bounded_and_preserves_silence_and_normal_levels() {
-        assert_eq!(quiet_gain(&[0; 1600]), 1.0);
-        assert_eq!(quiet_gain(&[2; 1600]), 1.0);
-        assert_eq!(quiet_gain(&[24, -24]), 8.0);
-        assert_eq!(quiet_gain(&[320, -320]), 2.0);
-        assert_eq!(quiet_gain(&[16384, -16384]), 1.0);
+        let gain = |pcm: &[i16], limit| {
+            let bytes: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            quiet_gain(&bytes, limit)
+        };
+        assert_eq!(gain(&[0; 1600], 128), 1.0);
+        assert_eq!(gain(&[2; 1600], 128), 1.0);
+        assert_eq!(gain(&[24, -24], 128), 8.0);
+        assert!(gain(&[127, -127], 128) > 1.0);
+        assert_eq!(gain(&[128, -128], 128), 1.0);
+        assert_eq!(gain(&[320, -320], 512), 2.0);
+        assert_eq!(gain(&[16384, -16384], 512), 1.0);
     }
 
     #[test]

@@ -7,6 +7,7 @@ if ($SdkArchive) { $SdkArchive = (Get-Item -LiteralPath $SdkArchive).FullName }
 if ($ZigDirectory) { $ZigDirectory = (Get-Item -LiteralPath $ZigDirectory).FullName }
 $oldPath = $env:Path
 $oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$oldLto = $env:CARGO_PROFILE_RELEASE_LTO
 $cargoDirectory = if ($env:CARGO_HOME) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_HOME)
 } else {
@@ -34,6 +35,8 @@ try {
     if ($ZigDirectory) { $env:Path = (Get-Item -LiteralPath $ZigDirectory).FullName + ';' + $env:Path }
     $armFlags = $compilerFlags + @('-C', 'target-cpu=generic', '-C', 'target-feature=+crt-static')
     $env:CARGO_ENCODED_RUSTFLAGS = $armFlags -join [char]31
+    # Keep ARM64 decoding inside the Classic Streaming finalization budget.
+    $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
     cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
     if ($LASTEXITCODE) { throw 'ARM build failed' }
     $elf = 'target/aarch64-unknown-linux-musl/release/tinyasr-classic'
@@ -47,5 +50,6 @@ try {
 } finally {
     $env:Path = $oldPath
     $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
+    $env:CARGO_PROFILE_RELEASE_LTO = $oldLto
     Pop-Location
 }

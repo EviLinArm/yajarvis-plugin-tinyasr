@@ -18,13 +18,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RPC:
-    def __init__(self, binary, assets, settings=None, await_ready=True):
+    def __init__(self, binary, assets, settings=None, await_ready=True, network=None, env=None):
         self.await_ready = await_ready
         self.started = time.perf_counter()
         self.stderr = tempfile.TemporaryFile()
         self.proc = subprocess.Popen([str(binary), str(assets)], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.stderr)
+                                     stdout=subprocess.PIPE, stderr=self.stderr, env=env)
         self.replies = queue.Queue()
+        self.send_lock = threading.Lock()
+        self.network = network
+        self.network_calls = 0
         self.id = 0
         self.settings = settings or {}
         self.reader = threading.Thread(target=self.receive, daemon=True)
@@ -36,7 +39,13 @@ class RPC:
                 size = struct.unpack("<I", frame)[0]
                 if not 0 < size <= 4 << 20:
                     raise ValueError("bad frame size")
-                self.replies.put(json.loads(self.proc.stdout.read(size)))
+                message = json.loads(self.proc.stdout.read(size))
+                if message.get("method") == "network":
+                    self.network_calls += 1
+                    reply = self.network(self.network_calls) if self.network else {"error": "network denied"}
+                    self.send(dict(id=message["id"], **reply))
+                else:
+                    self.replies.put(message)
         except (OSError, ValueError, struct.error) as error:
             self.replies.put(error)
 
@@ -56,11 +65,15 @@ class RPC:
             time.sleep(0.02)
         raise AssertionError("Timed out waiting for model state")
 
+    def send(self, message):
+        payload = json.dumps(message, separators=(",", ":")).encode()
+        with self.send_lock:
+            self.proc.stdin.write(struct.pack("<I", len(payload)) + payload)
+            self.proc.stdin.flush()
+
     def call(self, method, params=None, error=None):
         self.id += 1
-        payload = json.dumps(dict(id=self.id, method=method, params=params), separators=(",", ":")).encode()
-        self.proc.stdin.write(struct.pack("<I", len(payload)) + payload)
-        self.proc.stdin.flush()
+        self.send(dict(id=self.id, method=method, params=params))
         reply = self.replies.get(timeout=45)
         assert isinstance(reply, dict) and reply["id"] == self.id, reply
         if error:
@@ -91,7 +104,11 @@ def offer(session, model, version=1):
 
 
 def feed_silence(rpc, session, samples, block):
+    start = time.monotonic()
     for offset in range(0, samples, block):
+        delay = start + offset / 16000 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
         count = min(block, samples - offset)
         audio = base64.b64encode(bytes(2 * count)).decode("ascii")
         reply = rpc.call("stt.stream.feed", dict(session=session, offset=offset, samples=count, pcm=audio))
@@ -210,7 +227,7 @@ def main():
                   asr_sha256="", vad_file="silero_vad.onnx", vad_sha256="")
     assert all(defaults[key] == value for key, value in legacy.items())
     assert defaults | legacy == dict(legacy, mode="auto", language="ru", storage="auto",
-                                     wav_decoder="online", wav_beam="1")
+                                     wav_decoder="online", wav_beam="1", vpn_only=False)
     samples = 16000
     with RPC(binary, assets) as rpc:
         assert rpc.call("stt.stream.open", offer(1, model["default"], 2)) == {"status": "unsupported"}

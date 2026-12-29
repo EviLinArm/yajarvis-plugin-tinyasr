@@ -18,10 +18,13 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
-struct PinnedAsset {
-    file: String,
-    bytes: u64,
-    sha256: String,
+pub(crate) struct PinnedAsset {
+    pub file: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub url: String,
+    pub gzip_bytes: u64,
+    pub gzip_sha256: String,
 }
 
 fn manifest() -> &'static Manifest {
@@ -38,6 +41,28 @@ fn pinned(name: &str) -> &'static PinnedAsset {
         .iter()
         .find(|asset| asset.file == name)
         .expect("bundled model asset")
+}
+
+pub(crate) fn standard_assets() -> &'static [PinnedAsset] {
+    &manifest().assets
+}
+
+pub(crate) fn downloaded_dir(root: &Path) -> PathBuf {
+    root.join(format!("tinyasr-v2-{}", manifest().revision))
+}
+
+fn temporary_root() -> Result<&'static Path, String> {
+    let tmpfs = std::fs::read_to_string("/proc/mounts").is_ok_and(|mounts| {
+        mounts.lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            fields.next();
+            fields.next() == Some("/tmp") && fields.next() == Some("tmpfs")
+        })
+    });
+    if !tmpfs {
+        return Err("temporary_requires_tmpfs".into());
+    }
+    Ok(Path::new("/tmp"))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -160,6 +185,7 @@ impl From<&PinnedAsset> for Asset {
 pub struct Config {
     pub tuning: Tuning,
     pub weights: Weights,
+    pub vpn_only: bool,
 }
 
 impl Config {
@@ -226,6 +252,12 @@ impl Config {
         if storage == Storage::Temporary && !weights.standard() {
             return Err("Временный каталог поддерживает только стандартные веса.".into());
         }
+        let vpn_only = match settings.get("vpn_only") {
+            None | Some(Value::Null) => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or("Настройка загрузки через VPN должна быть переключателем.")?,
+        };
         Ok(Self {
             tuning: Tuning {
                 threads: number(settings, "threads", defaults.tuning.threads, 1, 4)?,
@@ -236,6 +268,7 @@ impl Config {
                 beam,
             },
             weights,
+            vpn_only,
         })
     }
 }
@@ -255,6 +288,10 @@ impl Weights {
             "временный каталог"
         } else if !self.standard() || self.storage == Storage::Custom {
             "собственные файлы"
+        } else if path.parent().and_then(Path::file_name)
+            == downloaded_dir(Path::new(".")).file_name()
+        {
+            "загрузка в панели"
         } else if path
             .parent()
             .and_then(Path::file_name)
@@ -264,6 +301,19 @@ impl Weights {
         } else {
             "каталог данных плагина"
         }
+    }
+
+    pub(crate) fn download_root<'a>(&self, dir: &'a Path) -> Result<(&'a Path, bool), String> {
+        if !self.standard() || self.storage == Storage::Custom {
+            return Err(
+                "Выбраны собственные веса. Установите их вручную или выберите стандартные файлы."
+                    .into(),
+            );
+        }
+        if self.storage == Storage::Temporary {
+            return Ok((temporary_root()?, true));
+        }
+        Ok((dir, false))
     }
 
     pub fn verify(&self, dir: &Path, vad_dir: &Path) -> Result<[PathBuf; 2], String> {
@@ -276,30 +326,41 @@ impl Weights {
         };
         let name = format!("tinyasr-{}", manifest().revision);
         if self.storage == Storage::Temporary {
-            let temp = Path::new("/tmp");
-            let tmpfs = std::fs::read_to_string("/proc/mounts").is_ok_and(|mounts| {
-                mounts.lines().any(|line| {
-                    let mut fields = line.split_ascii_whitespace();
-                    fields.next();
-                    fields.next() == Some("/tmp") && fields.next() == Some("tmpfs")
-                })
+            let root = temporary_root()?;
+            let temp = root.join(name);
+            return check(&temp, &temp).or_else(|error| {
+                let downloaded = downloaded_dir(root);
+                if downloaded
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+                {
+                    check(&downloaded, &downloaded)
+                } else {
+                    Err(error)
+                }
             });
-            if !tmpfs {
-                return Err("temporary_requires_tmpfs".into());
-            }
-            let temp = temp.join(name);
-            return check(&temp, &temp);
         }
         let local = check(dir, vad_dir);
         if local.is_ok() || !self.standard() || self.storage == Storage::Custom {
             return local;
         }
         let installed = dir.join(name);
-        if installed.is_dir() {
+        let legacy = if installed.is_dir() {
             check(&installed, &installed)
         } else {
             local
+        };
+        if legacy.is_ok() {
+            return legacy;
         }
+        let downloaded = downloaded_dir(dir);
+        if downloaded
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return check(&downloaded, &downloaded);
+        }
+        legacy
     }
 }
 

@@ -95,30 +95,35 @@ def cpu_time(rpc):
 
 def compare(args, corpus, rows):
     mode_settings = dict(language="profile")
-    old = tools.RPC(args.baseline, args.assets, await_ready=False)
+    old = tools.RPC(args.baseline, args.assets, mode_settings if args.v2 else None,
+                    await_ready=args.v2)
     new = tools.RPC(args.candidate, args.assets, mode_settings)
-    version = {"0.4.0": old, "0.5.0": new}
+    baseline_label, candidate_label = ("0.5.0", "0.5.0-v2") if args.v2 else ("0.4.0", "0.5.0")
+    version = {baseline_label: old, candidate_label: new}
+    full_modes = ("online", "context-1", "context-2", "context-4")
     with old, new:
         s = 0
         for iteration in range(args.repeat):
             for item in corpus:
                 lang = item.get("lang", "ru")
                 path = args.fixtures / item["wav"]
-                labels = ("0.4.0", "0.5.0") if iteration % 2 == 0 else ("0.5.0", "0.4.0")
+                labels = (baseline_label, candidate_label)
+                if iteration % 2:
+                    labels = labels[::-1]
                 for level in (1, *args.quiet):
                     pcm = read_wav(path, level)
                     for label in labels:
                         if label == "0.4.0" and lang != "ru":
                             continue
                         rpc = version[label]
-                        modes = ("online",) if label == "0.4.0" else ("online", "context-1", "context-2", "context-4")
+                        modes = ("online",) if label == "0.4.0" else full_modes
                         if not args.wav_only and level == 1:
                             modes = (*modes, "stream")
                         for mode in modes:
                             if args.stream_only and mode != "stream":
                                 continue
                             s += 1
-                            if label == "0.5.0" and mode != "stream":
+                            if label != "0.4.0" and mode != "stream":
                                 decoder, _, beam = mode.partition("-")
                                 rpc.call("configure", dict(mode_settings, wav_decoder=decoder, wav_beam=int(beam or "1")))
                             start, cpu = time.perf_counter(), cpu_time(rpc)
@@ -142,7 +147,7 @@ def compare(args, corpus, rows):
         for row,event in zip(requests,decoded,strict=True):
             row["decode_ms"]=event["decode_us"]/1000
             row["rtf"]=row["decode_ms"]/row["duration_ms"]
-            if row["mode"]=="stream" and label=="0.5.0":
+            if row["mode"]=="stream" and label!="0.4.0":
                 row["queue_ms"]=next(completed)["queued_peak_ms"]
     return {key: round(rpc.init_ms, 2) for key,rpc in version.items()}
 
@@ -173,6 +178,7 @@ def main():
     parser.add_argument("--quiet",type=float,nargs="*",default=[])
     parser.add_argument("--layout",type=int,nargs="+",default=[640,320,319,512,1600,1])
     parser.add_argument("--pace",type=float,default=0.5,help="Input pacing relative to real time")
+    parser.add_argument("--v2", action="store_true", help="Compare 0.5.0 and 0.5.0-v2 in both WAV decoders")
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument("--wav-only",action="store_true")
     modes.add_argument("--stream-only",action="store_true")

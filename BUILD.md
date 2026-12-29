@@ -15,7 +15,7 @@ rustup target add aarch64-unknown-linux-musl
 .\Build.ps1
 ```
 
-Если Zig расположен вне `PATH`, передайте `-ZigDirectory` с путём к каталогу `zig.exe`. Сборка создаёт `dist/tinyasr-classic-arm64.zip` и проверяет, что в нём статический AArch64 ELF без пользовательских путей машины сборки. В ZIP входят манифест и исполняемый файл. Веса скачиваются отдельно.
+Если Zig расположен вне `PATH`, передайте `-ZigDirectory` с путём к каталогу `zig.exe`. Сборка создаёт `dist/tinyasr-classic-arm64.zip` и проверяет, что в нём статический AArch64 ELF без пользовательских путей машины сборки. Для ARM64 включён полный LTO, чтобы декодирование в проверенном сценарии H2 укладывалось в лимит Streaming. В ZIP входят манифест и исполняемый файл. Веса скачиваются отдельно.
 
 ## Проверка на ПК
 
@@ -25,7 +25,10 @@ cargo test --locked
 cargo clippy --locked --all-targets
 python tools/test-provider.py target/release/tinyasr-classic.exe model-cache
 python tools/test-install-models.py
+python tools/test-download.py target/release/tinyasr-classic.exe
 ```
+
+Тест загрузки без аргументов проверяет ответы сетевого RPC и локальный SOCKS-сервер. Для проверки скачивания закреплённых файлов добавьте `--live --direct`: тест потребует доступ к Hugging Face и скачает веса несколько раз во временные каталоги ПК.
 
 Для проверки совпадения слов, границ и Commit с выдачей промежуточного текста запустите тест с проверенными весами:
 
