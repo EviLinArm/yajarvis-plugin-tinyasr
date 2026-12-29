@@ -227,7 +227,9 @@ def main():
                   asr_sha256="", vad_file="silero_vad.onnx", vad_sha256="")
     assert all(defaults[key] == value for key, value in legacy.items())
     assert defaults | legacy == dict(legacy, mode="auto", language="ru", storage="auto",
-                                     wav_decoder="online", wav_beam="1", vpn_only=False)
+                                     wav_decoder="online", wav_beam="1", vpn_only=False,
+                                     quality="fast", dictionary="", normalize_units=False,
+                                     quiet_speech=False)
     samples = 16000
     with RPC(binary, assets) as rpc:
         assert rpc.call("stt.stream.open", offer(1, model["default"], 2)) == {"status": "unsupported"}

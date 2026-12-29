@@ -16,6 +16,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 mod config;
 mod decode;
 mod download;
+mod speech;
 mod storage;
 mod wav;
 mod worker;
@@ -51,6 +52,7 @@ enum Job {
 
 #[derive(Default)]
 struct StreamProgress {
+    session: u64,
     cancelled: AtomicBool,
     queued: AtomicUsize,
     peak: AtomicUsize,
@@ -111,6 +113,7 @@ impl ModelState {
 struct State {
     active: Option<Active>,
     latest: u64,
+    last_stream: Option<Value>,
     batch: Option<Arc<AtomicBool>>,
     worker: Option<SyncSender<Job>>,
     config: Config,
@@ -141,6 +144,18 @@ fn lock_state(shared: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl State {
+    fn discard(&mut self, reason: &'static str) {
+        if let Some(active) = self.active.take() {
+            let stats = json!({"event":"stt_discard","session":active.offer.session,
+                "samples":active.received, "reason":reason,
+                "stage":if active.send.is_some() {"feed"}else{"end"},
+                "queued_peak_ms":active.progress.peak.load(Ordering::Relaxed)/16});
+            drop(active);
+            eprintln!("{stats}");
+            self.last_stream = Some(stats);
+        }
+    }
+
     fn shutdown(&mut self, error: Option<&str>) {
         if let Some(task) = self.download_task.take() {
             task.abort();
@@ -149,7 +164,7 @@ impl State {
             cancelled.store(true, Ordering::Release);
         }
         self.worker.take();
-        self.active.take();
+        self.discard("shutdown");
         self.loaded_weights = None;
         self.weights_source = None;
         self.languages.clear();
@@ -239,7 +254,7 @@ impl Provider {
             }
             None => "Веса не загружены.".into(),
         };
-        let tuning = state.config.tuning;
+        let tuning = state.config.tuning.clone();
         message.push_str(&format!(
             " Потоки для следующей реплики — {}. Пауза TinyASR — {} мс.",
             tuning.threads, tuning.pause_ms
@@ -266,7 +281,7 @@ impl Provider {
         if tuning.wav_decoder == WavDecoder::Context {
             message.push_str(&format!(" Beam {} для WAV Context.", tuning.beam));
         }
-        if let Some((mode, language, previous)) = state.last_request {
+        if let Some((mode, language, previous)) = &state.last_request {
             message.push_str(&format!(
                 " Последний запрос: {mode}, язык {language}, потоки {}.",
                 previous.threads
@@ -308,7 +323,42 @@ impl Provider {
             message.push(' ');
             message.push_str(status);
         }
-        json!({ "message": message, "ready": state.model_state == ModelState::Ready })
+        message.push_str(&format!(
+            " Профиль Streaming — {}. Подсказок в словаре — {}.",
+            tuning.quality.label(),
+            tuning.dictionary.len()
+        ));
+        if let Some(stats) = &state.last_stream {
+            let outcome = if let Some(us) = stats["end_us"].as_u64() {
+                format!("результат готов за {:.1} мс после End", us as f64 / 1000.)
+            } else {
+                let reason = match stats["reason"].as_str() {
+                    Some("host_cancel") => "отмена от YaJarvis",
+                    Some("superseded") => "начался новый запрос",
+                    Some("pcm_queue_overflow") => "очередь переполнена",
+                    Some("final_timeout") => "истекло время ожидания",
+                    Some("shutdown") => "плагин остановлен",
+                    _ => "ошибка декодирования",
+                };
+                format!(
+                    "{} во время {}",
+                    reason,
+                    if stats["stage"] == "end" {
+                        "завершения"
+                    } else {
+                        "приёма звука"
+                    }
+                )
+            };
+            message.push_str(&format!(
+                " Последний поток №{} — {}. Аудио {} мс, пик очереди {} мс.",
+                stats["session"],
+                outcome,
+                stats["samples"].as_u64().unwrap_or(0) / 16,
+                stats["queued_peak_ms"]
+            ));
+        }
+        json!({ "message": message, "ready": state.model_state == ModelState::Ready, "last_stream":state.last_stream })
     }
 
     async fn check_download_route(&self) -> Value {
@@ -530,19 +580,23 @@ impl Provider {
         state.ready_worker()?;
         let language = state.language(&offer.language)?;
         let (send, input) = mpsc::channel(PCM_QUEUE);
-        let progress = Arc::new(StreamProgress::default());
+        let progress = Arc::new(StreamProgress {
+            session: offer.session,
+            ..StreamProgress::default()
+        });
         state
             .ready_worker()?
             .try_send(Job::Stream(
                 input,
                 progress.clone(),
-                state.config.tuning,
+                state.config.tuning.clone(),
                 language,
             ))
             .map_err(|_| "decoder_busy")?;
         let session = offer.session;
+        state.discard("superseded");
         state.latest = session;
-        state.last_request = Some(("Streaming", language, state.config.tuning));
+        state.last_request = Some(("Streaming", language, state.config.tuning.clone()));
         state.active = Some(Active {
             offer,
             received: 0,
@@ -574,7 +628,7 @@ impl Provider {
                 active.progress.enqueue(PCM_BLOCK);
                 if send.try_send(Input::Pcm(block)).is_err() {
                     active.progress.dequeue(PCM_BLOCK);
-                    state.active.take();
+                    state.discard("pcm_queue_overflow");
                     return Err("pcm_queue_overflow".into());
                 }
             }
@@ -626,15 +680,20 @@ impl Provider {
             {
                 return Err("cancelled".into());
             }
-            state.active.take();
+            match &finished {
+                Err(_) => state.discard("final_timeout"),
+                Ok(Err(_)) => state.discard("decode_failed"),
+                Ok(Ok(_)) => {
+                    state.active.take();
+                    let stats = json!({"event":"stt_final","mode":"stream","samples":end.samples,
+                        "session":end.session,"queued_peak_ms":progress.peak.load(Ordering::Relaxed) / 16,
+                        "end_us":begin.elapsed().as_micros()});
+                    eprintln!("{stats}");
+                    state.last_stream = Some(stats);
+                }
+            }
         }
         let text = finished.map_err(|_| "final_timeout")??;
-        eprintln!(
-            "{}",
-            json!({"event":"stt_final","mode":"stream","samples":end.samples,
-            "queued_peak_ms":progress.peak.load(Ordering::Relaxed) / 16,
-            "end_us":begin.elapsed().as_micros()})
-        );
         Ok(json!(stt::Final {
             session: end.session,
             samples: end.samples,
@@ -654,14 +713,14 @@ impl Provider {
             }
             state.ready_worker()?;
             let language = state.language(params["language"].as_str().unwrap_or(""))?;
-            let tuning = state.config.tuning;
+            let tuning = state.config.tuning.clone();
             state
                 .ready_worker()?
                 .try_send(Job::Wav(
                     params,
                     reply,
                     cancelled.0.clone(),
-                    tuning,
+                    tuning.clone(),
                     language,
                 ))
                 .map_err(|_| "decoder_busy")?;
@@ -724,7 +783,7 @@ impl Plugin for Provider {
                     .as_ref()
                     .is_some_and(|a| a.offer.session == req.session)
                 {
-                    state.active.take();
+                    state.discard("host_cancel");
                 }
                 Ok(Value::Null)
             }),
@@ -957,6 +1016,73 @@ mod lifecycle_tests {
             None,
         );
         (provider, jobs)
+    }
+
+    #[tokio::test]
+    async fn cancel_during_end_never_transfers_text_to_the_next_turn() {
+        let (provider, jobs) = ready_provider();
+        provider.open(open(1)).unwrap();
+        let Job::Stream(mut input, old, _, _) = jobs.try_recv().unwrap() else {
+            panic!("expected stream")
+        };
+        provider
+            .feed(json!({"session":1,"offset":0,"samples":1,"pcm":"AAA="}))
+            .unwrap();
+        let first = provider.clone();
+        let pending =
+            tokio::spawn(async move { first.end(json!({"session":1,"samples":1})).await });
+        assert!(matches!(input.recv().await, Some(Input::Pcm(_))));
+        let Some(Input::End(reply)) = input.recv().await else {
+            panic!("expected End")
+        };
+        provider
+            .request(stt::CANCEL, json!({"session":1}))
+            .await
+            .unwrap();
+        let stats = provider.weights_status()["last_stream"].clone();
+        assert_eq!(stats["reason"], "host_cancel");
+        assert_eq!(stats["stage"], "end");
+        assert!(old.cancelled.load(Ordering::Acquire));
+        provider.open(open(2)).unwrap();
+        let _ = reply.send(Ok("obsolete".into()));
+        assert_eq!(pending.await.unwrap().unwrap_err(), "cancelled");
+        provider
+            .request(stt::CANCEL, json!({"session":1}))
+            .await
+            .unwrap();
+        assert_eq!(
+            provider
+                .feed(json!({"session":2,"offset":0,"samples":1,"pcm":"AAA="}))
+                .unwrap()["received"],
+            1
+        );
+        assert!(!provider.weights_status().to_string().contains("obsolete"));
+    }
+
+    #[test]
+    fn dictionary_and_profile_are_snapshotted_per_turn() {
+        let (provider, jobs) = ready_provider();
+        provider.configure(
+            read(json!({"quality":"balanced","dictionary":"Кабинет, кабинет; Альфа Бета"}))
+                .unwrap(),
+        );
+        provider.open(open(1)).unwrap();
+        provider.configure(Map::new());
+        let Job::Stream(_, _, tuning, _) = jobs.try_recv().unwrap() else {
+            panic!("expected stream")
+        };
+        assert_eq!(tuning.quality, config::Quality::Balanced);
+        assert_eq!(&*tuning.dictionary, &["кабинет", "альфа бета"]);
+        assert!(!provider.weights_status().to_string().contains("кабинет"));
+        for bad in [
+            json!({"quality":"unknown"}),
+            json!({"dictionary":"я".repeat(65)}),
+            json!({"dictionary":(0..33).map(|n|n.to_string()).collect::<Vec<_>>().join(",")}),
+            json!({"quiet_speech":"true"}),
+            json!({"dictionary":"!!!"}),
+        ] {
+            assert!(Config::read(bad.as_object().unwrap()).is_err());
+        }
     }
 
     #[test]

@@ -40,6 +40,29 @@ cargo test --locked --release -- --include-ignored
 
 В `tests/fixtures/daylight-stars.wav` находится синтетическая русская фраза «Почему днём не видно звёзд?». Тесты вызывают тот же RPC, что и ядро. Для парных замеров на Windows используется `tools/compare-provider.py`. Передайте два исполняемых файла, каталог весов, корпус с `references.json` и путь для отчёта. Для сравнения двух сборок с одинаковыми режимами распознавания добавьте `--review`. Проверка завершится ошибкой, если результаты хотя бы одной пары не совпадут. Для замера с реальной скоростью речи укажите `--pace 1`. Ключ `--stream-only` исключает WAV из прогона.
 
+### Проверка окончаний и профилей 0.6.0
+
+Для быстрой проверки нужен только текущий бинарник, проверенные веса и запись из `tests/fixtures`. Тест обрезает тишину, меняет границы блоков и проверяет, что последнее слово сохранилось.
+
+```powershell
+python tools/test-endings.py target/release/tinyasr-classic.exe model-cache
+```
+
+Для сравнения версий укажите Windows-бинарник 0.5.1 и каталог с десятью синтетическими WAV. Для каждого файла в массиве `references.json` должны быть поля `wav`, `reference`, `lang` и `speech_end_ms`. Порядок записей для наборов `long` и теста чисел указан в [отчёте](V0.6.0.md). Используйте отдельные выходные файлы. В подробных отчётах сохраняются результаты распознавания.
+
+```powershell
+python tools/test-endings.py target/release/tinyasr-classic.exe model-cache $corpus
+$pair = @($previous, 'target/release/tinyasr-classic.exe', 'model-cache', $corpus)
+python tools/bench-060.py @pair base.json --pace 1 --profiles fast
+python tools/bench-060.py @pair profiles.json
+python tools/bench-060.py @pair long.json --suite long
+python tools/bench-060.py @pair tail.json --suite tail --profiles fast
+python tools/bench-060.py @pair quiet.json --suite quiet --quiet-speech
+python tools/bench-060.py @pair wav.json --suite wav
+```
+
+Для `--suite tail` в исходной записи должно быть хотя бы 400 мс тишины после отметки `speech_end_ms`. Для `--suite long` скрипт собирает три реплики с паузами 420 мс. Измерения Streaming отсчитываются от End внутри плагина. Для WAV время включает весь запрос.
+
 На Linux тест установщика также проверяет двоичную передачу через оболочку и безопасное восстановление после обрыва связи. Запустите его в среде BusyBox для проверки совместимости с Лайт 1.
 
 ## Установка весов

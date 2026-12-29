@@ -21,12 +21,16 @@ pub struct Online<'m> {
     endpoints: Vec<usize>,
     finished: bool,
     emit_partial: bool,
+    turn_pause: Option<usize>,
+    digit_padding: usize,
 }
 
 // Allow an isolated word (possibly an address) extra time for the command
 // to start. No keyword list or reference transcript is used.
 const QUIET: usize = 24; // 768 ms
 const ISOLATED_EXTRA: usize = 6; // 192 ms
+const LOOKAHEAD: usize = 10 * CHUNK; // 320 ms of 16 kHz audio
+const MAX_PADDING: usize = 5 * LOOKAHEAD; // cap synthetic silence at 1.6 s
 
 impl<'m> Online<'m> {
     pub fn new(model: &'m Models, language: &str) -> Result<Self, String> {
@@ -49,6 +53,106 @@ impl<'m> Online<'m> {
             endpoints: Vec::new(),
             finished: false,
             emit_partial: true,
+            turn_pause: None,
+            digit_padding: 0,
+        })
+    }
+
+    /// Classic owns the utterance boundary. Keep all pieces until its End,
+    /// including pieces arriving after the VAD falls silent.
+    pub fn for_utterance(model: &'m Models, language: &str, pause: usize) -> Result<Self, String> {
+        let mut online = Self::with_pause(model, language, usize::MAX)?;
+        online.set_emit_partial(false);
+        online.turn_pause = Some(pause);
+        Ok(online)
+    }
+
+    // Stretch a sustained pause after a lone digit in the private decoder
+    // only. Spread the look-ahead over multiple feeds. Never skip input,
+    // advance VAD, or tell Classic that artificial samples were received.
+    fn extend_digit_pause(&mut self) {
+        let Some(pause) = self.turn_pause else { return };
+        let start = pause.saturating_sub(8).max(16);
+        if self.quiet < start || !(self.quiet - start).is_multiple_of(4) || self.digit_padding >= 3
+        {
+            return;
+        }
+        if self.digit_padding == 0 {
+            let digit = self
+                .tokens
+                .last()
+                .and_then(|t| self.model.asr.pieces.get(t.id as usize))
+                .is_some_and(|s| s.ends_with(|c: char| c.is_ascii_digit()));
+            if !digit || !Self::single_digit(&self.output()) {
+                return;
+            }
+        }
+        self.tokens.extend(self.stream.accept(&[0.0; LOOKAHEAD]));
+        self.digit_padding += 1;
+    }
+
+    fn single_digit(words: &[Word]) -> bool {
+        words
+            .last()
+            .is_some_and(|w| w.text.len() == 1 && w.text.as_bytes()[0].is_ascii_digit())
+    }
+
+    /// Has the detector seen speech in this utterance?
+    pub fn heard_speech(&self) -> bool {
+        self.spoke
+    }
+
+    /// A weak lexical piece can justify a separate context pass.
+    pub fn uncertain(&self) -> bool {
+        self.tokens.iter().any(|t| {
+            t.logp < -0.5
+                && self
+                    .model
+                    .asr
+                    .pieces
+                    .get(t.id as usize)
+                    .is_some_and(|s| s.chars().any(char::is_alphanumeric))
+        })
+    }
+
+    /// Finish a single Classic utterance. Count real trailing silence towards
+    /// the look-ahead instead of appending a full second to every request.
+    pub fn finish_utterance(&mut self) -> Vec<Word> {
+        if self.finished || !self.spoke {
+            self.finished = true;
+            return Vec::new();
+        }
+        self.finished = true;
+        let model = self.model;
+        model.with_threads(|| {
+            self.tokens.extend(self.stream.accept(&self.pending));
+            self.pending.clear();
+            let words = self.output();
+            // A single digit can still grow into a multi-digit number.
+            let number = Self::single_digit(&words);
+            // Reserve at least 864 ms for delayed pieces. Bound the work even
+            // if a host is configured with a very long endpoint timeout.
+            let target = self.turn_pause.unwrap_or(QUIET).clamp(27, 32)
+                + if words.len() < 2 { ISOLATED_EXTRA } else { 0 };
+            let before = self.tokens.len();
+            let extra = self.digit_padding * LOOKAHEAD;
+            // A fraction of a step can produce zero encoder output. Complete
+            // whole steps instead. Never count speculative padding twice.
+            let missing = target.saturating_sub(self.quiet) * CHUNK;
+            let needed = missing.next_multiple_of(LOOKAHEAD).min(3 * LOOKAHEAD);
+            let needed = if number {
+                (needed + 3 * LOOKAHEAD).min(MAX_PADDING)
+            } else {
+                needed
+            };
+            for _ in (extra..needed).step_by(LOOKAHEAD) {
+                self.tokens.extend(self.stream.accept(&[0.0; LOOKAHEAD]));
+            }
+            if self.tokens.len() == before {
+                words
+            } else {
+                self.output()
+            }
         })
     }
 
@@ -110,12 +214,14 @@ impl<'m> Online<'m> {
                 let was_speaking = self.spoke;
                 if self.active {
                     self.spoke = true;
+                    self.digit_padding = 0;
                     self.quiet = 0;
                 } else if self.spoke {
                     self.quiet += 1;
                 }
                 let changed = !new.is_empty() || self.spoke != was_speaking;
                 self.tokens.extend(new);
+                self.extend_digit_pause();
                 if self.quiet >= self.pause.saturating_add(ISOLATED_EXTRA)
                     || (self.quiet >= self.pause
                         && words(&model.asr.pieces, &self.tokens, 0.0)

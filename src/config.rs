@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 use tinyasr::Models;
@@ -130,8 +130,30 @@ enum Storage {
     Custom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quality {
+    #[default]
+    Fast,
+    Balanced,
+    Accurate,
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Быстрый",
+            Self::Balanced => "Сбалансированный",
+            Self::Accurate => "Точный",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tuning {
+    pub quality: Quality,
+    pub dictionary: Arc<[String]>,
+    pub normalize: bool,
+    pub quiet_speech: bool,
     pub threads: usize,
     pub pause_ms: usize,
     pub mode: Mode,
@@ -143,6 +165,10 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            quality: Quality::Fast,
+            dictionary: Arc::default(),
+            normalize: false,
+            quiet_speech: false,
             threads: 2,
             pause_ms: 768,
             mode: Mode::Auto,
@@ -205,6 +231,13 @@ impl Config {
         if !pause_ms.is_multiple_of(VAD_STEP_MS) {
             return Err("Пауза распознавания должна быть кратна 32 мс.".into());
         }
+        let quality = match text(settings, "quality")?.unwrap_or("fast") {
+            "fast" => Quality::Fast,
+            "balanced" => Quality::Balanced,
+            "accurate" => Quality::Accurate,
+            _ => return Err("Выберите профиль распознавания.".into()),
+        };
+        let dictionary = parse_dictionary(text(settings, "dictionary")?.unwrap_or_default())?;
         let mode = match text(settings, "mode")?.unwrap_or("auto") {
             "auto" => Mode::Auto,
             "wav" => Mode::Wav,
@@ -264,6 +297,10 @@ impl Config {
         };
         Ok(Self {
             tuning: Tuning {
+                quality,
+                dictionary,
+                normalize: flag(settings, "normalize_units")?,
+                quiet_speech: flag(settings, "quiet_speech")?,
                 threads: number(settings, "threads", defaults.tuning.threads, 1, 4)?,
                 pause_ms,
                 mode,
@@ -455,6 +492,42 @@ pub fn load_verified([asr, vad]: [PathBuf; 2]) -> Result<Models, String> {
         return Err("model_missing_russian".into());
     }
     Ok(models)
+}
+
+fn flag(settings: &Map<String, Value>, key: &str) -> Result<bool, String> {
+    match settings.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("{key} должен быть переключателем.")),
+    }
+}
+
+fn parse_dictionary(raw: &str) -> Result<Arc<[String]>, String> {
+    if raw.len() > 2048 {
+        return Err("Сократите словарь до 2048 байт.".into());
+    }
+    let mut phrases = Vec::new();
+    for word in raw
+        .split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if word.chars().count() > 64
+            || !word.chars().any(char::is_alphanumeric)
+            || word.chars().any(char::is_control)
+        {
+            return Err("В каждой подсказке нужна буква или цифра. Длина до 64 символов.".into());
+        }
+        let phrase = word.to_lowercase();
+        if !phrases.contains(&phrase) {
+            if phrases.len() >= 32 {
+                return Err("В словаре можно указать до 32 подсказок.".into());
+            }
+            phrases.push(phrase);
+        }
+    }
+    Ok(phrases.into())
 }
 
 fn number(
