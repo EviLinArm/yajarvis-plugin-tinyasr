@@ -1,18 +1,16 @@
 {
   "id": "tinyasr-classic",
   "name": "TinyASR Classic",
-  "description": "Локальное распознавание речи для своего пайплайна YaJarvis",
+  "description": "Распознаёт речь на устройстве. Нужен поток PCM от YaJarvis. После установки нажмите «Установить стандартные веса».",
   "version": "0.6.0",
   "kind": "rust",
   "main": "tinyasr-classic",
   "arch": "arm64",
   "api": 2,
   "category": "assistant",
-  "min_core": "0.11.8",
   "provides": [
     "stt",
-    "stt_stream",
-    "local_stt"
+    "stt_stream"
   ],
   "permissions": [
     "network"
@@ -26,17 +24,6 @@
         "en-ru-uk"
       ],
       "default": "en-ru-uk"
-    },
-    {
-      "key": "mode",
-      "label": "Транспорт",
-      "type": "select",
-      "options": [
-        "auto",
-        "wav"
-      ],
-      "default": "auto",
-      "hint": "Auto принимает поток при поддержке ядра. WAV принимает готовую запись."
     },
     {
       "key": "language",
@@ -62,7 +49,7 @@
         "custom"
       ],
       "default": "auto",
-      "hint": "Auto и data сохраняют веса в data/models.tmp. YaJarvis 0.11.8 пропускает их при копировании и удаляет вместе с плагином. После обновления один раз запустите TinyASR для переноса старых весов. В режиме temporary веса пропадут после перезагрузки."
+      "hint": "Auto и data сохраняют веса в data/models.tmp. YaJarvis пропускает их при копировании и удаляет вместе с плагином. После обновления один раз запустите TinyASR для переноса старых весов. В режиме temporary веса пропадут после перезагрузки."
     },
     {
       "key": "vpn_only",
@@ -81,7 +68,7 @@
         "accurate"
       ],
       "default": "fast",
-      "hint": "fast для быстрого ответа. balanced уточняет короткие запросы до 4 секунд. accurate обрабатывает речь с контекстом и может отвечать дольше. Для WAV выберите декодер ниже."
+      "hint": "fast для быстрого ответа. balanced уточняет короткие запросы до 4 секунд. accurate обрабатывает речь с контекстом и может отвечать дольше."
     },
     {
       "key": "quiet_speech",
@@ -95,7 +82,7 @@
       "label": "Словарь для распознавания с контекстом",
       "type": "text",
       "default": "",
-      "hint": "До 32 слов или фраз через запятую. Действует в accurate, в balanced до 4 секунд и в WAV Context. Для словаря нужен Beam не ниже 2. Плагин выберет его сам."
+      "hint": "До 32 слов или фраз через запятую. В профиле accurate словарь действует на все фразы, в balanced — на фразы до 4 секунд."
     },
     {
       "key": "normalize_units",
@@ -123,30 +110,7 @@
       "step": 32,
       "unit": "мс",
       "default": 768,
-      "hint": "Влияет на обработку тишины и окончания чисел в быстром и сбалансированном режимах и WAV Online. Конец записи определяет YaJarvis."
-    },
-    {
-      "key": "wav_decoder",
-      "label": "Декодер WAV",
-      "type": "select",
-      "options": [
-        "online",
-        "context"
-      ],
-      "default": "online",
-      "hint": "Online соответствует прежнему декодеру. Context анализирует запись целиком по фрагментам. На поток не влияет."
-    },
-    {
-      "key": "wav_beam",
-      "label": "Beam для WAV Context",
-      "type": "select",
-      "options": [
-        "1",
-        "2",
-        "4"
-      ],
-      "default": "1",
-      "hint": "Учитывается только для WAV Context."
+      "hint": "Влияет на обработку тишины и окончания чисел в быстром и сбалансированном режимах. Конец записи определяет YaJarvis."
     },
     {
       "key": "asr_file",

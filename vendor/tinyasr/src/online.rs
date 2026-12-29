@@ -117,7 +117,7 @@ impl<'m> Online<'m> {
 
     /// Finish a single Classic utterance. Count real trailing silence towards
     /// the look-ahead instead of appending a full second to every request.
-    pub fn finish_utterance(&mut self) -> Vec<Word> {
+    pub fn finish_utterance(&mut self, complete: impl FnOnce(&str) -> bool) -> Vec<Word> {
         if self.finished || !self.spoke {
             self.finished = true;
             return Vec::new();
@@ -126,8 +126,19 @@ impl<'m> Online<'m> {
         let model = self.model;
         model.with_threads(|| {
             self.tokens.extend(self.stream.accept(&self.pending));
-            self.pending.clear();
             let words = self.output();
+            // Only skip *synthetic* work. Require two full steps of real VAD
+            // silence and check the final partial frame that VAD never saw.
+            let settled =
+                self.quiet * CHUNK >= 2 * LOOKAHEAD && self.pending.iter().all(|s| s.abs() < 0.01);
+            self.pending.clear();
+            if settled
+                && let [word] = words.as_slice()
+                && complete(&word.text)
+                && !self.uncertain()
+            {
+                return words;
+            }
             // A single digit can still grow into a multi-digit number.
             let number = Self::single_digit(&words);
             // Reserve at least 864 ms for delayed pieces. Bound the work even

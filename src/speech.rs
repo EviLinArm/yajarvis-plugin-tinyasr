@@ -1,4 +1,11 @@
 //! Local signal handling and optional formatting, scoped to one utterance.
+
+// Online capitalizes the first word. Never turn a prefix, question or
+// substring into an instruction. The host alone decides what to execute.
+pub(super) fn is_isolated_stop(word: &str) -> bool {
+    matches!(word, "Стоп" | "стоп" | "СТОП" | "Stop" | "stop" | "STOP")
+}
+
 /// A stable gain avoids modulating individual syllables. At the first
 /// ordinary-level block, disable it for the rest of this request.
 #[derive(Default)]
@@ -149,6 +156,24 @@ pub(super) fn normalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_complete_stop_words_are_eligible() {
+        for word in ["Стоп", "стоп", "СТОП", "stop", "Stop", "STOP"] {
+            assert!(is_isolated_stop(word));
+        }
+        for word in [
+            "стопа",
+            "Стоп-кадр",
+            "Стоп?",
+            "не стоп",
+            "Стоп, продолжай",
+            "stopping",
+            "",
+        ] {
+            assert!(!is_isolated_stop(word));
+        }
+    }
+
     #[test]
     fn quantities_are_conservative() {
         assert_eq!(

@@ -70,13 +70,6 @@ fn temporary_root() -> Result<&'static Path, String> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Mode {
-    #[default]
-    Auto,
-    Wav,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Language {
     #[default]
     Russian,
@@ -115,13 +108,6 @@ impl Language {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WavDecoder {
-    #[default]
-    Online,
-    Context,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Storage {
     #[default]
     Auto,
@@ -156,10 +142,7 @@ pub struct Tuning {
     pub quiet_speech: bool,
     pub threads: usize,
     pub pause_ms: usize,
-    pub mode: Mode,
     pub language: Language,
-    pub wav_decoder: WavDecoder,
-    pub beam: usize,
 }
 
 impl Default for Tuning {
@@ -171,10 +154,7 @@ impl Default for Tuning {
             quiet_speech: false,
             threads: 2,
             pause_ms: 768,
-            mode: Mode::Auto,
             language: Language::Russian,
-            wav_decoder: WavDecoder::Online,
-            beam: 1,
         }
     }
 }
@@ -238,11 +218,6 @@ impl Config {
             _ => return Err("Выберите профиль распознавания.".into()),
         };
         let dictionary = parse_dictionary(text(settings, "dictionary")?.unwrap_or_default())?;
-        let mode = match text(settings, "mode")?.unwrap_or("auto") {
-            "auto" => Mode::Auto,
-            "wav" => Mode::Wav,
-            _ => return Err("Выберите режим Auto или WAV.".into()),
-        };
         let language = match text(settings, "language")?.unwrap_or("ru") {
             "ru" => Language::Russian,
             "uk" => Language::Ukrainian,
@@ -250,18 +225,6 @@ impl Config {
             "profile" => Language::Profile,
             _ => return Err("Выберите русский, украинский, английский или язык профиля.".into()),
         };
-        let wav_decoder = match text(settings, "wav_decoder")?.unwrap_or("online") {
-            "online" => WavDecoder::Online,
-            "context" => WavDecoder::Context,
-            _ => return Err("Выберите декодер WAV Online или Context.".into()),
-        };
-        let beam = match settings.get("wav_beam") {
-            Some(Value::String(value)) => value.parse().unwrap_or_default(),
-            _ => number(settings, "wav_beam", 1, 1, 4)?,
-        };
-        if !matches!(beam, 1 | 2 | 4) {
-            return Err("Для WAV Context выберите Beam 1, 2 или 4.".into());
-        }
         let storage = match text(settings, "storage")?.unwrap_or("auto") {
             "auto" => Storage::Auto,
             "data" => Storage::Data,
@@ -303,10 +266,7 @@ impl Config {
                 quiet_speech: flag(settings, "quiet_speech")?,
                 threads: number(settings, "threads", defaults.tuning.threads, 1, 4)?,
                 pause_ms,
-                mode,
                 language,
-                wav_decoder,
-                beam,
             },
             weights,
             vpn_only,

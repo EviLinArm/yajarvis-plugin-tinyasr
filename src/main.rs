@@ -1,4 +1,4 @@
-use config::{Config, MODEL, Mode, Tuning, WavDecoder, Weights};
+use config::{Config, MODEL, Tuning, Weights};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process, streaming_stt as stt};
 use serde::de::DeserializeOwned;
 use std::{
@@ -18,7 +18,6 @@ mod decode;
 mod download;
 mod speech;
 mod storage;
-mod wav;
 mod worker;
 use worker::LoadError;
 
@@ -28,10 +27,9 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 const PCM_BLOCK: usize = 640;
 const PCM_QUEUE: usize = 24;
-const WAV_TIMEOUT: Duration = Duration::from_secs(40);
 
 type TextResult = Result<String, String>;
-type TextReply = oneshot::Sender<TextResult>;
+type TextReply = oneshot::Sender<Result<(String, Instant), String>>;
 
 enum Input {
     Pcm(Vec<i16>),
@@ -45,7 +43,6 @@ enum Job {
         Tuning,
         &'static str,
     ),
-    Wav(Value, TextReply, Arc<AtomicBool>, Tuning, &'static str),
     Reload(u64, oneshot::Sender<Result<bool, LoadError>>),
     SelfTest(oneshot::Sender<bool>),
 }
@@ -83,14 +80,6 @@ impl Drop for Active {
     }
 }
 
-struct CancelWav(Arc<AtomicBool>);
-
-impl Drop for CancelWav {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ModelState {
     #[default]
@@ -114,7 +103,7 @@ struct State {
     active: Option<Active>,
     latest: u64,
     last_stream: Option<Value>,
-    batch: Option<Arc<AtomicBool>>,
+    self_testing: bool,
     worker: Option<SyncSender<Job>>,
     config: Config,
     config_error: Option<String>,
@@ -125,7 +114,7 @@ struct State {
     load_error: Option<String>,
     model_state: ModelState,
     model_loaded: Arc<Notify>,
-    last_request: Option<(&'static str, &'static str, Tuning)>,
+    last_request: Option<(&'static str, usize)>,
     download_task: Option<tokio::task::AbortHandle>,
     download_route: Option<download::RouteKind>,
     download_message: Option<String>,
@@ -160,9 +149,7 @@ impl State {
         if let Some(task) = self.download_task.take() {
             task.abort();
         }
-        if let Some(cancelled) = self.batch.take() {
-            cancelled.store(true, Ordering::Release);
-        }
+        self.self_testing = false;
         self.worker.take();
         self.discard("shutdown");
         self.loaded_weights = None;
@@ -272,19 +259,13 @@ impl Provider {
             ModelState::Stopped => " Декодер остановлен.",
         });
         message.push_str(&format!(
-            " TinyASR {}. Настройки следующей реплики: {:?}, {:?}, WAV {:?}.",
+            " TinyASR {}. Язык следующей реплики — {:?}.",
             env!("CARGO_PKG_VERSION"),
-            tuning.mode,
             tuning.language,
-            tuning.wav_decoder
         ));
-        if tuning.wav_decoder == WavDecoder::Context {
-            message.push_str(&format!(" Beam {} для WAV Context.", tuning.beam));
-        }
-        if let Some((mode, language, previous)) = &state.last_request {
+        if let Some((language, threads)) = &state.last_request {
             message.push_str(&format!(
-                " Последний запрос: {mode}, язык {language}, потоки {}.",
-                previous.threads
+                " Последний запрос получен через Streaming, язык {language}, потоки {threads}."
             ));
         }
         if state.model_state == ModelState::Ready
@@ -313,9 +294,7 @@ impl Provider {
         if state.storage_warning {
             message.push_str(" Не удалось завершить перенос весов. Проверьте файлы до удаления плагина и создания копии YaJarvis.");
         } else if state.weights_source == Some("собственные файлы") {
-            message.push_str(
-                " Файл больше 8 МиБ в папке данных помешает создать копию YaJarvis 0.11.8.",
-            );
+            message.push_str(" Файл больше 8 МиБ в папке данных помешает создать копию YaJarvis.");
         } else if state.weights_source == Some("data/models.tmp") {
             message.push_str(" Веса не входят в резервную копию YaJarvis.");
         }
@@ -330,7 +309,12 @@ impl Provider {
         ));
         if let Some(stats) = &state.last_stream {
             let outcome = if let Some(us) = stats["end_us"].as_u64() {
-                format!("результат готов за {:.1} мс после End", us as f64 / 1000.)
+                let before = stats["before_flush_us"].as_u64().unwrap_or_default();
+                format!(
+                    "после конца записи до результата {:.1} мс, из них до начала финальной обработки {:.1} мс",
+                    us as f64 / 1000.,
+                    before as f64 / 1000.
+                )
             } else {
                 let reason = match stats["reason"].as_str() {
                     Some("host_cancel") => "отмена от YaJarvis",
@@ -504,7 +488,7 @@ impl Provider {
     fn queue_reload(
         state: &mut State,
     ) -> Result<oneshot::Receiver<Result<bool, LoadError>>, &'static str> {
-        if state.active.is_some() || state.batch.is_some() || state.model_state.loading() {
+        if state.active.is_some() || state.self_testing || state.model_state.loading() {
             return Err("Дождитесь окончания распознавания или загрузки и повторите.");
         }
         let (reply, result) = oneshot::channel();
@@ -547,17 +531,17 @@ impl Provider {
         json!({ "message": message })
     }
 
-    async fn wait_for_model(&self, stream: bool) -> Result<(), String> {
+    async fn wait_for_model(&self) -> Result<(), String> {
         let loaded = {
             let state = lock_state(&self.0);
-            if !state.model_state.loading() || (stream && state.config.tuning.mode == Mode::Wav) {
+            if !state.model_state.loading() {
                 return Ok(());
             }
             state.model_loaded.clone()
         };
         let notified = loaded.notified();
         if lock_state(&self.0).model_state.loading() {
-            // H1 allows two seconds for stream.open. Reserve time for the reply.
+            // The host allows two seconds for stream.open. Reserve time for the reply.
             tokio::time::timeout(Duration::from_millis(1400), notified)
                 .await
                 .map_err(|_| "weights_loading")?;
@@ -567,14 +551,11 @@ impl Provider {
 
     fn open(&self, offer: stt::Open) -> Result<Value, String> {
         if !offer.supported() {
-            return Ok(json!(stt::OpenReply::Unsupported));
+            return Err("unsupported_stream_offer".into());
         }
         let mut state = lock_state(&self.0);
-        if state.config.tuning.mode == Mode::Wav {
-            return Ok(json!(stt::OpenReply::Unsupported));
-        }
         check_model(&offer.model)?;
-        if state.batch.is_some() || offer.session <= state.latest {
+        if state.self_testing || offer.session <= state.latest {
             return Err("busy_or_stale_session".into());
         }
         state.ready_worker()?;
@@ -596,7 +577,7 @@ impl Provider {
         let session = offer.session;
         state.discard("superseded");
         state.latest = session;
-        state.last_request = Some(("Streaming", language, state.config.tuning.clone()));
+        state.last_request = Some((language, state.config.tuning.threads));
         state.active = Some(Active {
             offer,
             received: 0,
@@ -683,17 +664,18 @@ impl Provider {
             match &finished {
                 Err(_) => state.discard("final_timeout"),
                 Ok(Err(_)) => state.discard("decode_failed"),
-                Ok(Ok(_)) => {
+                Ok(Ok((_, finish_started))) => {
                     state.active.take();
                     let stats = json!({"event":"stt_final","mode":"stream","samples":end.samples,
                         "session":end.session,"queued_peak_ms":progress.peak.load(Ordering::Relaxed) / 16,
+                        "before_flush_us":finish_started.duration_since(begin).as_micros(),
                         "end_us":begin.elapsed().as_micros()});
                     eprintln!("{stats}");
                     state.last_stream = Some(stats);
                 }
             }
         }
-        let text = finished.map_err(|_| "final_timeout")??;
+        let (text, _) = finished.map_err(|_| "final_timeout")??;
         Ok(json!(stt::Final {
             session: end.session,
             samples: end.samples,
@@ -701,58 +683,18 @@ impl Provider {
         }))
     }
 
-    async fn batch(&self, params: Value) -> Result<Value, String> {
-        check_model(params["model"].as_str().unwrap_or(""))?;
-        self.wait_for_model(false).await?;
-        let (reply, result) = oneshot::channel();
-        let cancelled = CancelWav(Arc::new(AtomicBool::new(false)));
-        {
-            let mut state = lock_state(&self.0);
-            if state.active.is_some() || state.batch.is_some() {
-                return Err("decoder_busy".into());
-            }
-            state.ready_worker()?;
-            let language = state.language(params["language"].as_str().unwrap_or(""))?;
-            let tuning = state.config.tuning.clone();
-            state
-                .ready_worker()?
-                .try_send(Job::Wav(
-                    params,
-                    reply,
-                    cancelled.0.clone(),
-                    tuning.clone(),
-                    language,
-                ))
-                .map_err(|_| "decoder_busy")?;
-            state.batch = Some(cancelled.0.clone());
-            let label = match tuning.wav_decoder {
-                WavDecoder::Online => "WAV Online",
-                WavDecoder::Context => "WAV Context",
-            };
-            state.last_request = Some((label, language, tuning));
-        }
-        let result = tokio::time::timeout(WAV_TIMEOUT, result)
-            .await
-            .map_err(|_| "wav_timeout")?
-            .map_err(|_| "worker_stopped")??;
-        if cancelled.0.load(Ordering::Acquire) {
-            return Err("cancelled".into());
-        }
-        Ok(json!({"text":result}))
-    }
-
     async fn self_test(&self) -> Result<Value, String> {
         let (reply, result) = oneshot::channel();
         {
             let mut state = lock_state(&self.0);
-            if state.active.is_some() || state.batch.is_some() {
+            if state.active.is_some() || state.self_testing {
                 return Err("decoder_busy".into());
             }
             state
                 .ready_worker()?
                 .try_send(Job::SelfTest(reply))
                 .map_err(|_| "decoder_busy")?;
-            state.batch = Some(Arc::new(AtomicBool::new(false)));
+            state.self_testing = true;
         }
         let ready = result.await.map_err(|_| "worker_stopped")?;
         Ok(json!({"message":if ready {
@@ -770,7 +712,7 @@ impl Plugin for Provider {
             stt::OPEN => Box::pin(async move {
                 let offer: stt::Open = read(params)?;
                 if offer.supported() {
-                    self.wait_for_model(true).await?;
+                    self.wait_for_model().await?;
                 }
                 self.open(offer)
             }),
@@ -787,7 +729,6 @@ impl Plugin for Provider {
                 }
                 Ok(Value::Null)
             }),
-            "stt.transcribe" => Box::pin(self.batch(params)),
             "panel.action" => Box::pin(async move {
                 match params["action"].as_str() {
                     Some("weights-status") => Ok(self.weights_status()),
@@ -870,8 +811,6 @@ async fn main() -> io::Result<()> {
 mod lifecycle_tests {
     use super::*;
     use crate::config::load_verified;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::path::Path;
     use tinyasr::{Event, Online};
 
     #[test]
@@ -944,12 +883,54 @@ mod lifecycle_tests {
 
     #[test]
     #[ignore = "requires the verified TinyASR model files"]
+    fn only_settled_standalone_stop_can_skip_padding_at_end() {
+        let dir = PathBuf::from(std::env::var_os("TINYASR_TEST_ASSETS").expect("model directory"));
+        let models = load_verified(Weights::default().verify(&dir, &dir).unwrap()).unwrap();
+        let samples = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(2)
+                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+                .collect()
+        };
+        let stop = samples(include_bytes!("../tests/fixtures/stop.pcm"));
+        let continuation = samples(include_bytes!("../tests/fixtures/daylight-stars.pcm"));
+        for (quiet_ms, more, eligible) in
+            [(800, false, true), (400, false, false), (800, true, false)]
+        {
+            let mut decoder = Online::for_utterance(&models, "ru", 24).unwrap();
+            for block in stop.chunks(PCM_BLOCK) {
+                assert!(decoder.push(block).is_empty());
+            }
+            assert!(decoder.push(&vec![0.; quiet_ms * 16]).is_empty());
+            if more {
+                assert!(decoder.push(&continuation).is_empty());
+            }
+            let mut matched = false;
+            let words = decoder.finish_utterance(|word| {
+                matched = speech::is_isolated_stop(word);
+                matched
+            });
+            assert_eq!(matched && !decoder.uncertain(), eligible);
+            if more {
+                assert!(words.len() > 1);
+                assert!(words.last().unwrap().text.starts_with("зв"));
+            } else {
+                assert!(words[0].text.starts_with("Стоп"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the verified TinyASR model files"]
     fn commit_only_preserves_words_boundaries_and_positions() {
         let dir = PathBuf::from(std::env::var_os("TINYASR_TEST_ASSETS").expect("model directory"));
         let models = load_verified(Weights::default().verify(&dir, &dir).unwrap()).unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/daylight-stars.wav");
-        let pcm = wav::read(&fixture).unwrap();
+        let bytes = include_bytes!("../tests/fixtures/daylight-stars.pcm");
+        assert!(bytes.len().is_multiple_of(2));
+        let pcm: Vec<i16> = bytes
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
         type WordTiming = (String, u32, u32, bool);
         let read = |partial, layout: &[usize]| {
             let mut online = Online::new(&models, "ru").unwrap();
@@ -1044,7 +1025,7 @@ mod lifecycle_tests {
         assert_eq!(stats["stage"], "end");
         assert!(old.cancelled.load(Ordering::Acquire));
         provider.open(open(2)).unwrap();
-        let _ = reply.send(Ok("obsolete".into()));
+        let _ = reply.send(Ok(("obsolete".into(), Instant::now())));
         assert_eq!(pending.await.unwrap().unwrap_err(), "cancelled");
         provider
             .request(stt::CANCEL, json!({"session":1}))
@@ -1103,27 +1084,10 @@ mod lifecycle_tests {
         let provider = Provider::start([PathBuf::new(), PathBuf::new()], &Map::new(), || {
             panic!("simulated loader failure");
         });
-        provider.wait_for_model(false).await.unwrap();
+        provider.wait_for_model().await.unwrap();
         let state = lock_state(&provider.0);
         assert_eq!(state.ready_worker().unwrap_err(), "worker_stopped");
         assert!(state.model_state == ModelState::Failed);
-    }
-
-    #[tokio::test]
-    async fn stop_cancels_pending_wav() {
-        let (provider, jobs) = ready_provider();
-        let queued = provider.clone();
-        let batch = tokio::spawn(async move { queued.batch(json!({})).await });
-        tokio::task::yield_now().await;
-        let Job::Wav(_, reply, cancelled, _, _) = jobs.try_recv().expect("WAV was not queued")
-        else {
-            panic!("expected WAV")
-        };
-        provider.stop();
-        assert!(cancelled.load(Ordering::Acquire));
-        drop(reply);
-        assert!(batch.await.unwrap().is_err());
-        assert_eq!(provider.weights_status()["ready"], false);
     }
 
     #[test]
@@ -1133,7 +1097,7 @@ mod lifecycle_tests {
         let Job::Stream(_paused, old, _, _) = jobs.recv().unwrap() else {
             panic!("expected stream")
         };
-        let frame = STANDARD.encode([0; PCM_BLOCK * 2]);
+        let frame = stt::Audio::from_pcm(1, 0, &[0; PCM_BLOCK]).unwrap().pcm;
         for i in 0..PCM_QUEUE {
             provider
                 .feed(json!({"session":1,"offset":i*PCM_BLOCK,"samples":PCM_BLOCK,"pcm":frame}))

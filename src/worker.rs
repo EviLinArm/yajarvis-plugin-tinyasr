@@ -2,7 +2,7 @@
 use crate::{
     Job, ModelState, State,
     config::{MODEL, Weights, load_verified},
-    decode::{self, batch_job, stream_job},
+    decode::{self, stream_job},
     lock_state,
 };
 use jarvis_plugin_sdk::json;
@@ -49,19 +49,6 @@ pub(super) fn spawn(
                             stream_job(&loaded.models, input, &progress, tuning, language);
                         }
                     }
-                    Job::Wav(params, reply, cancelled, tuning, language) => {
-                        let text = loaded
-                            .as_mut()
-                            .ok_or_else(|| "weights_not_loaded".into())
-                            .and_then(|loaded| {
-                                loaded.set_threads(tuning.threads);
-                                batch_job(&loaded.models, &params, tuning, language, &cancelled)
-                            });
-                        if let Some(state) = shared.upgrade() {
-                            lock_state(&state).batch = None;
-                        }
-                        let _ = reply.send(text);
-                    }
                     Job::Reload(revision, reply) => {
                         let _ = reply.send(update_weights(
                             &shared,
@@ -75,7 +62,7 @@ pub(super) fn spawn(
                             .as_ref()
                             .is_some_and(|loaded| decode::self_test(&loaded.models));
                         if let Some(state) = shared.upgrade() {
-                            lock_state(&state).batch = None;
+                            lock_state(&state).self_testing = false;
                         }
                         let _ = reply.send(result);
                     }

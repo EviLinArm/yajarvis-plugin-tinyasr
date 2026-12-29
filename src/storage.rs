@@ -1,4 +1,4 @@
-//! YaJarvis 0.11.8 skips *.tmp directories in backups, preserves the entire
+//! YaJarvis skips *.tmp directories in backups, preserves the entire
 //! data directory during updates and removes it even if the plugin is stopped.
 //! Paths come from the host's working directory, never from restored JSON.
 use crate::config::{Weights, downloaded_dir, revision, standard_assets};

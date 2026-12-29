@@ -18,7 +18,6 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

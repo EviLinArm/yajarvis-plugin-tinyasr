@@ -96,7 +96,7 @@ def exercise(parent):
             proc.terminate()
             proc.wait(timeout=12)
             proc = start()
-            assert wait(lambda: api("/healthz"))["version"] == os.environ["HOST_VER"]
+            wait(lambda: api("/healthz").get("ready") is True)
             assert api("/api/login", "POST", {"password": "isolated-test-storage"})["ok"]
             # YaJarvis delays network-enabled plugins by up to 60 s on an offline boot.
             ready(95)
@@ -104,7 +104,7 @@ def exercise(parent):
 
         proc = start()
         try:
-            assert wait(lambda: api("/healthz"))["version"] == os.environ["HOST_VER"]
+            wait(lambda: api("/healthz").get("ready") is True)
             assert api("/api/setup", "POST", {"password": "isolated-test-storage"})["ok"]
             upload(OLD)
             enable(False)

@@ -959,7 +959,6 @@ version = "0.1.0"
 name = "tinyasr-classic"
 version = "0.6.0"
 dependencies = [
- "base64 0.22.1",
  "dlmalloc",
  "flate2",
  "fs2",
